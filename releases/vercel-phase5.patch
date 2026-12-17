@@ -1,0 +1,507 @@
+diff --git a/app/page.tsx b/app/page.tsx
+--- a/app/page.tsx
++++ b/app/page.tsx
+@@ -13,6 +13,8 @@
+ } from '@/lib/room-client'
+ import { fetchAvailableMatches, fetchMatchesByIds } from '@/lib/match-client'
+ import { LEGENDS_AUCTION_MODE, MATCH_AUCTION_MODE, MATCH_ROOM_BUDGET_OPTIONS, MATCH_ROOM_SQUAD_OPTIONS } from '@/lib/match-auction'
++import { Landing } from '@/components/home/Landing'
++import { takeAction, validRoomCode } from '@/lib/room-invite'
+ import { ActionCard } from '@/components/home/ActionCard'
+ import { AuctionModeSelector } from '@/components/home/AuctionModeSelector'
+ import { MatchAuctionFields } from '@/components/home/MatchAuctionFields'
+@@ -24,6 +26,7 @@
+ 
+ export default function HomePage() {
+   const router = useRouter()
++  const [invite, setInvite] = useState('')
+   const [userInitial, setUserInitial] = useState('U')
+   const [rooms, setRooms] = useState<Room[]>([])
+   const [counts, setCounts] = useState<Record<string, number>>({})
+@@ -61,15 +64,20 @@
+         const currentUser = await getBrowserSessionUser()
+         if (!active) return
+ 
+-        if (!currentUser) {
+-          router.replace('/auth/login')
+-          return
++        if (!currentUser) return
++        const action = takeAction()
++        if (action === 'create') setCreateOpen(true)
++        if (validRoomCode(action)) {
++          setJoinCode(action)
++          setJoinOpen(true)
+         }
+ 
+         void ensureUserProfile(currentUser, supabaseClient).catch(() => {})
+         setUserId(currentUser.id)
+         const email = currentUser.email || 'U'
+         setUserInitial(email.charAt(0).toUpperCase())
++      } catch {
++        if (active) setError('Sign-in is temporarily unavailable. You can still try the practice auction.')
+       } finally {
+         if (active) setInitializing(false)
+       }
+@@ -79,6 +87,21 @@
+       active = false
+     }
+   }, [router])
++
++  useEffect(() => {
++    function readInvite() {
++      const code = new URLSearchParams(window.location.hash.slice(1)).get('join') || ''
++      setInvite(validRoomCode(code) ? code : '')
++      if (!userId || !validRoomCode(code)) return
++      setCreateOpen(false)
++      setJoinCode(code)
++      setJoinOpen(true)
++      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
++    }
++    readInvite()
++    window.addEventListener('hashchange', readInvite)
++    return () => window.removeEventListener('hashchange', readInvite)
++  }, [userId])
+ 
+   const fetchRooms = useCallback(async () => {
+     if (!userId) return
+@@ -236,7 +259,6 @@
+       setSelectedMatchId('')
+       setMatchBudget(MATCH_ROOM_BUDGET_OPTIONS[0])
+       setMatchSquadSize(MATCH_ROOM_SQUAD_OPTIONS[0])
+-      await fetchRooms()
+       router.push(`/room/${result.room_id}/lobby`)
+     } catch (createError) {
+       setError(createError instanceof Error ? createError.message : 'Failed to create room')
+@@ -268,7 +290,6 @@
+       setJoinOpen(false)
+       setJoinCode('')
+       setJoinTeam('')
+-      await fetchRooms()
+       router.push(`/room/${data.room_id}/lobby`)
+     } catch (joinError) {
+       setError(joinError instanceof Error ? joinError.message : 'Failed to join room')
+@@ -309,6 +330,8 @@
+     if (roomsLoading) return 'Syncing'
+     return `${filteredRooms.length} rooms`
+   }, [filteredRooms.length, initializing, roomsLoading])
++
++  if (!userId) return <Landing invite={invite} error={error} />
+ 
+   return (
+     <div className="home-page screen page-with-navbar">
+@@ -481,6 +504,7 @@
+                   className="input-field font-mono"
+                   type="text"
+                   placeholder="e.g. 7492816"
++                  inputMode="numeric"
+                   value={joinCode}
+                   onChange={(event) => setJoinCode(event.target.value.replace(/\D/g, ''))}
+                   maxLength={7}
+diff --git a/app/layout.tsx b/app/layout.tsx
+--- a/app/layout.tsx
++++ b/app/layout.tsx
+@@ -10,8 +10,8 @@
+ const fontMono = JetBrains_Mono({ subsets: ['latin'], weight: ['400', '700'], variable: '--font-mono' })
+ 
+ export const metadata: Metadata = {
+-  title: APP_NAME,
+-  description: 'Real-time multiplayer franchise cricket auction rooms powered by Supabase.'
++  title: APP_NAME + ' | Play a mock IPL auction with friends',
++  description: 'Host a private T20 cricket auction, bid against friends and compare your best XI. Try a practice auction before signing in.'
+ }
+ 
+ const themeInitScript = `
+diff --git a/components/home/Landing.tsx b/components/home/Landing.tsx
+new file mode 100644
+--- /dev/null
++++ b/components/home/Landing.tsx
+@@ -0,0 +1,138 @@
++'use client'
++
++import { useState } from 'react'
++import { useRouter } from 'next/navigation'
++import { APP_DISCLAIMER, APP_NAME } from '@/lib/branding'
++import { rememberAction, validRoomCode } from '@/lib/room-invite'
++import styles from './Landing.module.css'
++
++const players = [
++  { name: 'Kabir Rao', role: 'Fast bowler', number: '27', ceiling: 4, color: '#ffca3a' },
++  { name: 'Dev Malik', role: 'Opening batter', number: '09', ceiling: 5, color: '#61e6c6' },
++  { name: 'Arun Das', role: 'All-rounder', number: '36', ceiling: 6, color: '#ff976e' }
++]
++
++function Shirt({ number, color }: { number: string; color: string }) {
++  return (
++    <svg className={styles.shirt} viewBox="0 0 230 200" aria-hidden="true">
++      <defs>
++        <linearGradient id="fabric" x2="0.9" y2="1">
++          <stop stopColor="#fff" stopOpacity=".52"/><stop offset=".36" stopColor="#fff" stopOpacity="0"/>
++          <stop offset=".78" stopColor="#151629" stopOpacity=".19"/><stop offset="1" stopColor="#fff" stopOpacity=".17"/>
++        </linearGradient>
++        <path id="jersey" d="M85 13 Q115 25 145 13 L193 31 224 85 181 107 174 93 177 184 Q115 198 53 184 L56 93 49 107 6 85 37 31Z"/>
++        <clipPath id="outline"><use href="#jersey"/></clipPath>
++      </defs>
++      <use href="#jersey" fill={color}/>
++      <g clipPath="url(#outline)" fill="#0c2131">
++        <path d="M36 30 85 13 100 22 57 44 55 94 49 107 0 88 0 0ZM194 30 145 13 130 22 173 44 175 94 181 107 230 88 230 0Z"/>
++        <path d="M80 7 Q115 64 150 7Z"/>
++        <path d="M49 110 115 173 181 110 181 126 115 184 49 126Z" opacity=".12"/>
++        <path d="M50 135 115 190 180 135V204H50Z" opacity=".16"/>
++        <path d="M59 38 51 122 39 77ZM171 38 179 122 191 77Z" opacity=".3"/>
++        <path d="M4 73 53 98M177 98 226 73" stroke={color} strokeWidth="5"/>
++        <text x="115" y="61" fontFamily="Arial,sans-serif" fontWeight="900" fontSize="12" letterSpacing="3" textAnchor="middle">ARENA</text>
++        <text x="115" y="142" fontFamily="var(--font-display)" fontSize="97" textAnchor="middle">{number}</text>
++        <use href="#jersey" fill="url(#fabric)"/>
++      </g>
++    </svg>
++  )
++}
++
++function PracticeAuction() {
++  const [index, setIndex] = useState(0)
++  const [bid, setBid] = useState(2)
++  const [purse, setPurse] = useState(10)
++  const [won, setWon] = useState(0)
++  const [result, setResult] = useState('')
++  const player = players[index]
++  const last = index === players.length - 1
++  const price = bid + 1
++  function offer() {
++    if (price > purse || result) return
++    if (price <= player.ceiling) {
++      setBid(price + 1)
++    } else {
++      setPurse(purse - price)
++      setWon(won + 1)
++      setResult('You signed ' + player.name + ' for ₹' + price + ' Cr.')
++    }
++  }
++  function next() {
++    setIndex(last ? 0 : index + 1)
++    if (last) { setPurse(10); setWon(0) }
++    setResult('')
++    setBid(2)
++  }
++  return (
++    <section className={styles.demo} aria-label="Practice auction">
++      <div className={styles.strip}><span>Practice auction</span><span>0{index+1} / 03</span></div>
++      <div className={styles.player}>
++        <Shirt {...player}/>
++        <div><small>{player.role}</small><h2>{player.name}</h2><span>Base price ₹2 Cr</span></div>
++      </div>
++      <div className={styles.purse}><span>Purse <b>₹{purse} Cr</b></span><span>Signed <b>{won}</b></span></div>
++      <div className={styles.live} aria-live="polite">
++        {result ? <strong>{result}</strong> : <><span>{bid === 2 ? 'Rival bid' : 'Rival raised to'}</span><strong>₹{bid} Cr</strong></>}
++      </div>
++      <div className={styles.buttons}>
++        {result ? <button onClick={next}>{last ? 'Play again' : 'Next player →'}</button> : <>
++          <button onClick={offer} disabled={price > purse}>{price > purse ? 'Over budget' : 'Bid ₹' + price + ' Cr'}</button>
++          <button onClick={() => setResult('Rival signed ' + player.name + ' for ₹' + bid + ' Cr.')}>Pass</button>
++        </>}
++      </div>
++      <p>{last && result ? 'Final squad · ' + won + ' signed · ₹' + purse + ' Cr left' : 'Three sample players. One ₹10 Cr purse.'}</p>
++    </section>
++  )
++}
++
++export function Landing({ invite, error }: { invite: string; error: string | null }) {
++  const router = useRouter()
++  const [typed, setTyped] = useState<string | null>(null)
++  const [warning, setWarning] = useState('')
++  const code = typed ?? invite
++  function enter(action: string) {
++    if (!rememberAction(action) && action) {
++      setWarning('This browser cannot save your selection. Sign in first, then open your room from the dashboard.')
++      return
++    }
++    router.push('/auth/login')
++  }
++  return (
++    <main className={styles.page}>
++      <div className={styles.wrap}>
++        <header className={styles.header}>
++          <div className={styles.brand}><span aria-hidden="true">{'///'}</span>{APP_NAME}</div>
++          <nav><a href="#how">How to play</a><button onClick={() => enter('')}>Sign in ↗</button></nav>
++        </header>
++        <div className={styles.hero}>
++          <section className={styles.copy}>
++            <small>Multiplayer cricket auction</small>
++            <h1>Build your<br/><em>dream XI.</em></h1>
++            <p>Host a private auction. Bid against friends for your favourite T20 players and see who builds the strongest squad.</p>
++            <button className={styles.create} onClick={() => enter('create')}>Create a room <span aria-hidden="true">→</span></button>
++            <form onSubmit={e => {
++              e.preventDefault()
++              if (!validRoomCode(code)) { setWarning('Enter the seven-digit code from your host.'); return }
++              enter(code)
++            }}>
++              <label htmlFor="invite-code">{invite ? 'Your invitation' : 'Already have a room code?'}</label>
++              <div className={styles.join}>
++                <input id="invite-code" autoComplete="off" inputMode="numeric" placeholder="7-digit code" value={code} onChange={e => {setTyped(e.target.value.replace(/\D/g, '').slice(0,7));setWarning('')}}/>
++                <button>Join room</button>
++              </div>
++            </form>
++            {(warning || error) && <p role="alert">{warning || error}</p>}
++          </section>
++          <PracticeAuction/>
++        </div>
++        <section className={styles.how} id="how" aria-label="How to play">
++          <article><small>01 / Set up</small><h2>Invite your friends</h2><p>Choose the purse, squad size and bid timer. Share the private link or room code.</p></article>
++          <article><small>02 / Bid</small><h2>Beat the clock</h2><p>Raise the bid or pass. Each new bid resets the clock. Only the winner pays.</p></article>
++          <article><small>03 / Results</small><h2>Compare squads</h2><p>See how your best XI ranks, check your biggest buys and share your results.</p></article>
++        </section>
++        <footer className={styles.footer}><span>{APP_DISCLAIMER}</span><span>Built by Sarth Patkar</span></footer>
++      </div>
++    </main>
++  )
++}
+diff --git a/components/home/Landing.module.css b/components/home/Landing.module.css
+new file mode 100644
+--- /dev/null
++++ b/components/home/Landing.module.css
+@@ -0,0 +1,85 @@
++.page {
++  --lime: #cefa6c;
++  --ink: #091c21;
++  --line: #c3efdf33;
++  min-height: 100svh;
++  background: radial-gradient(ellipse at 78% 35%, #144745, transparent 49%), #081a20;
++  color: #f6f6ed;
++  font: 500 18px/1.45 var(--font-body);
++  color-scheme: dark;
++}
++.wrap { width: min(1160px, 89%); margin: auto }
++.header, .header nav, .brand, .join, .buttons, .strip, .live, .purse, .footer, .create {
++  display: flex; align-items: center; justify-content: space-between; gap: 16px;
++}
++.header { min-height: 88px; border-bottom: 1px solid var(--line) }
++.brand { font: 34px/1 var(--font-display); letter-spacing: .03em; gap: 11px }
++.brand span { color: var(--lime); font: 900 italic 27px/1 Arial,sans-serif; letter-spacing: -2px }
++.header nav { gap: 30px; font-weight: 700 }
++.page button, .page input { font: inherit; font-weight: 700; border-radius: 8px; min-height: 46px }
++.page button { cursor: pointer; padding: 0 21px; transition: filter .15s, transform .15s; color: inherit; border: 1px solid #cceddd61; background: #ffffff06 }
++.page button:hover, .page a:hover { filter: brightness(1.16); text-decoration: underline }
++.page button:active { transform: translateY(1px) }
++.page :is(input,button,a):focus-visible { outline: 3px solid #ffcf62; outline-offset: 4px }
++.hero { display: grid; grid-template-columns: 1.1fr 1fr; align-items: center; gap: 7%; padding: clamp(46px,6vw,86px) 0 }
++.page small, .strip, .copy label { font: 600 12px/1.5 var(--font-mono); letter-spacing: .12em; text-transform: uppercase; color: var(--lime) }
++.copy small::before, .strip span:first-child::before { content: ''; display: inline-block; width: 8px; height: 8px; background: currentColor; border-radius: 50%; margin: 0 10px 1px 0 }
++.copy h1 { font: 400 clamp(84px,9.4vw,142px)/.9 var(--font-display); margin: 21px 0; letter-spacing: -.015em; color: inherit }
++.copy h1 em { color: var(--lime); font-style: normal }
++.copy > p, .how p { color: #c0d3d2; max-width: 425px; margin: 0; font-size: 20px; line-height: 1.42 }
++.copy > p[role=alert] { margin-top: 12px; font-size: 17px; color: #ffb5a8 }
++.page .create, .buttons button:first-child { background: var(--lime); color: var(--ink); border: none; font-size: 21px; min-height: 56px }
++.page .create { margin: 29px 0 26px; width: min(400px,100%) }
++.create span { font: 26px Arial }
++.copy form { max-width: 400px }
++.copy label { display: block; font-size: 11px; color: #c0d3d2; margin-bottom: 9px }
++.join { gap: 9px }
++.join input { flex: 1; min-width: 0; width: 100px; border: 1px solid var(--line); font: 500 16px var(--font-mono); background: #061418; padding: 0 14px; letter-spacing: .075em }
++.join input::placeholder { color: #93b3b3; letter-spacing: 0 }
++.demo { position: relative; isolation: isolate; border-radius: 22px; background: #0b2229; box-shadow: 0 28px 64px #0004; border: 1px solid #72a39a70; padding: 0 27px 21px; overflow: hidden }
++.strip { height: 58px; color: #e2f5e9; letter-spacing: .08em }
++.strip span:first-child::before { color: #ffa969 }
++.strip span:last-child { color: #aac4bf }
++.player { display: flex; flex-direction: column; justify-content: center; align-items: center; position: relative; text-align: center; background: repeating-radial-gradient(ellipse at center, transparent 0 35px,#aafde214 36px 37px),linear-gradient(120deg,#143d42,#1c5a53); margin: 0 -27px; padding: 14px 0 20px; border-block: 1px solid var(--line) }
++.shirt { width: min(60%,214px); filter: drop-shadow(0 12px 9px #001e2380); margin-bottom: 8px }
++.player h2, .how h2 { font: 400 45px/1 var(--font-display); letter-spacing: .02em; margin: 3px 0; color: inherit }
++.player span, .purse, .demo p { color: #c0d3d2; font-size: 17px; font-weight: 600 }
++.purse { padding: 14px 0; border-bottom: 1px solid var(--line) }
++.purse b { color: #fff; margin-left: 5px }
++.live { min-height: 72px; font-size: 19px; line-height: 1.16 }
++.live strong { font-size: 21px; color: var(--lime) }
++.live span + strong { font: 600 27px var(--font-mono); letter-spacing: -.03em }
++.buttons { gap: 12px }
++.buttons button { min-height: 56px; flex: 1 }
++.buttons button:first-child { flex: 2 }
++.buttons button:disabled { opacity: .55; cursor: default; text-decoration: none }
++.demo p { margin: 14px 0 0; font-size: 15px; text-align: center }
++.how { border-block: 1px solid var(--line); display: grid; grid-template-columns: repeat(3,1fr); gap: 5%; padding: 38px 0 }
++.how h2 { font-size: 31px; margin: 12px 0 8px }
++.how p { font-size: 17px }
++.footer { padding: 25px 0; font-size: 15px; color: #abc3c4 }
++@media (max-width: 820px) {
++  .wrap { max-width: 550px }
++  .hero { grid-template-columns: 1fr; gap: 40px; padding: 38px 0 }
++  .copy h1 { font-size: clamp(74px, 19vw, 108px) }
++  .page .create, .copy form, .copy > p { width: 100%; max-width: none }
++  .how { grid-template-columns: 1fr; gap: 23px; padding: 28px 0 }
++  .how h2 { margin: 6px 0 }
++  .footer { align-items: start; flex-direction: column }
++  .header { min-height: 72px }
++  .brand { font-size: 27px; gap: 7px }
++  .header nav { gap: 12px; font-size: 16px }
++  .header button { padding: 0 12px }
++  .page small { font-size: 11px }
++  .demo { padding-inline: 18px }
++  .player { margin-inline: -18px }
++}
++@media (max-width: 470px) {
++  .header a { display: none }
++  .copy > p { font-size: 18px }
++  .join button, .buttons button { padding: 0 13px }
++  .strip { font-size: 11px }
++}
++@media (prefers-reduced-motion: reduce) {
++  .page button { transition: none }
++}
+diff --git a/lib/room-invite.ts b/lib/room-invite.ts
+new file mode 100644
+--- /dev/null
++++ b/lib/room-invite.ts
+@@ -0,0 +1,29 @@
++export const validRoomCode = (value: string) => /^[1-9][0-9]{6}$/.test(value)
++
++export function invitePath(code: string) {
++  return validRoomCode(code) ? '/#join=' + code : '/room/join'
++}
++
++const key = 'arena-pending-action'
++
++export function rememberAction(action: string) {
++  try {
++    if (!action) sessionStorage.removeItem(key)
++    else sessionStorage.setItem(key, JSON.stringify({ action, expires: Date.now() + 900000 }))
++    return true
++  } catch {
++    return false
++  }
++}
++
++export function takeAction() {
++  try {
++    const raw = sessionStorage.getItem(key)
++    sessionStorage.removeItem(key)
++    if (!raw) return ''
++    const { action, expires } = JSON.parse(raw)
++    return expires > Date.now() && typeof action === 'string' && (action === 'create' || validRoomCode(action)) ? action : ''
++  } catch {
++    return ''
++  }
++}
+diff --git a/components/lobby/RoomCodeDisplay.tsx b/components/lobby/RoomCodeDisplay.tsx
+--- a/components/lobby/RoomCodeDisplay.tsx
++++ b/components/lobby/RoomCodeDisplay.tsx
+@@ -1,5 +1,6 @@
+ 'use client'
+ 
++import { invitePath } from '@/lib/room-invite'
+ import { useMemo, useState } from 'react'
+ 
+ type Props = { code: string }
+@@ -20,13 +21,23 @@
+ }
+ 
+ export function RoomCodeDisplay({ code }: Props) {
+-  const [copied, setCopied] = useState(false)
++  const [notice, setNotice] = useState('')
+   const fact = useMemo(() => getAuctionTip(code), [code])
+ 
+-  const handleCopy = async () => {
+-    await navigator.clipboard.writeText(code)
+-    setCopied(true)
+-    setTimeout(() => setCopied(false), 1500)
++  const inviteUrl = () => window.location.origin + invitePath(code)
++  async function copy(link: boolean) {
++    const value = link ? inviteUrl() : code
++    try {
++      await navigator.clipboard.writeText(value)
++      setNotice(link ? 'Invite link copied.' : 'Code copied.')
++    } catch {
++      setNotice('Copy manually: ' + value)
++    }
++  }
++
++  function whatsapp() {
++    const text = 'Join my T20 Arena auction. Room code ' + code + ' ' + inviteUrl()
++    window.open('https://wa.me/?text=' + encodeURIComponent(text), '_blank', 'noopener,noreferrer')
+   }
+ 
+   return (
+@@ -35,10 +46,15 @@
+       <div className="rc-thala text-gold font-display text-lg tracking-[0.18em] uppercase">Auction Room Live</div>
+       <div className="rc-code-wrap">
+         <div className="rc-code">{code}</div>
+-        <button className={`copy-btn ${copied ? 'copied' : ''}`} onClick={handleCopy}>
+-          <span>{copied ? 'Copied!' : 'Copy'}</span>
++        <button className="copy-btn" type="button" onClick={() => void copy(false)}>
++          Copy code
+         </button>
+       </div>
++      <div className="flex flex-wrap justify-center gap-2 mt-4">
++        <button type="button" className="btn btn-primary" onClick={() => void copy(true)}>Copy invite link</button>
++        <button type="button" className="btn btn-ghost" onClick={whatsapp}>WhatsApp</button>
++      </div>
++      <p role="status" className="text-sm break-all mt-2">{notice}</p>
+       <div className="mt-4 rounded-xl border border-[rgba(245,197,24,0.25)] bg-[rgba(245,197,24,0.08)] px-4 py-3">
+         <div className="text-[0.65rem] font-mono uppercase tracking-[0.24em] text-gold">Auction Tip</div>
+         <p className="mt-2 text-sm text-secondary">{fact}</p>
+diff --git a/lib/results-virality.ts b/lib/results-virality.ts
+--- a/lib/results-virality.ts
++++ b/lib/results-virality.ts
+@@ -383,5 +383,5 @@
+ }
+ 
+ export function getInviteText(roomName: string, roomCode: string, appOrigin: string) {
+-  return `Think you can build a better team next time?\n\nJoin my ${APP_NAME} room${roomName ? `: ${roomName}` : ''}\nRoom code: ${roomCode}\n${appOrigin}/room/join\n\nUnofficial fan-made simulator. Not affiliated with or endorsed by the BCCI, IPL, or any franchise.`
+-}
++  return `Think you can build a better team next time?\n\nJoin my ${APP_NAME} room${roomName ? `: ${roomName}` : ''}\nRoom code: ${roomCode}\n${appOrigin}/#join=${roomCode}\n\nUnofficial fan-made simulator. Not affiliated with or endorsed by the BCCI, IPL, or any franchise.`
++}
+diff --git a/components/auth/AuthForm.tsx b/components/auth/AuthForm.tsx
+--- a/components/auth/AuthForm.tsx
++++ b/components/auth/AuthForm.tsx
+@@ -70,7 +70,7 @@
+     },
+     {
+       title: 'Real Player Pool',
+-      copy: 'Bid on a deep T20 player pool with AI avatar art.'
++      copy: 'Bid on a deep T20 player pool across batting and bowling roles.'
+     },
+     {
+       title: 'Budget Strategy',
+diff --git a/components/auth/HeroSide.tsx b/components/auth/HeroSide.tsx
+--- a/components/auth/HeroSide.tsx
++++ b/components/auth/HeroSide.tsx
+@@ -9,7 +9,7 @@
+     },
+     {
+       title: 'Real Player Pool',
+-      copy: 'Bid on a deep T20 player pool with stylized avatars.'
++      copy: 'Bid on a deep T20 player pool with friends.'
+     },
+     {
+       title: 'Budget Strategy',
+@@ -23,8 +23,8 @@
+ 
+   const mobileHighlights = [
+     { label: 'Teams', value: '10' },
+-    { label: 'Players', value: '250+' },
+-    { label: 'Purse', value: '₹250Cr' }
++    { label: 'Bidding', value: 'Live' },
++    { label: 'Purse', value: '₹100Cr' }
+   ]
+ 
+   return (
+@@ -38,7 +38,7 @@
+             <div className="auth-hero-copy">
+               <p className="hero-eyebrow">Multiplayer Auction Game</p>
+               <h1 className="hero-title auth-hero-title">
+-                <span className="line-1">T20 Auction</span>
++                <span className="line-1">T20</span>
+                 <span className="line-2">Arena</span>
+               </h1>
+               <p className="hero-desc auth-hero-desc">
+@@ -52,11 +52,11 @@
+                 <span className="auth-stat-label">Teams</span>
+               </div>
+               <div className="auth-stat-card">
+-                <span className="auth-stat-value">250+</span>
+-                <span className="auth-stat-label">Players</span>
++                <span className="auth-stat-value">Live</span>
++                <span className="auth-stat-label">Bidding</span>
+               </div>
+               <div className="auth-stat-card">
+-                <span className="auth-stat-value">₹250Cr</span>
++                <span className="auth-stat-value">₹100Cr</span>
+                 <span className="auth-stat-label">Budget</span>
+               </div>
+             </section>

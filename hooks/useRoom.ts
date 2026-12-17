@@ -1,6 +1,8 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useRoomSession } from '@/hooks/useRoomSession'
+import { startTiming } from '@/lib/load-timing'
 import { getBrowserSessionUser, supabaseClient } from '@/lib/supabase'
 import { Room, RoomParticipant } from '@/types'
 import type { RealtimeStatus } from '@/hooks/useAuction'
@@ -68,6 +70,7 @@ export function useRoom(roomId: string | null, options: UseRoomOptions = {}) {
   const hydrate = useCallback(async () => {
     if (!roomId) return
 
+    const finishTiming = startTiming('room')
     setLoading(true)
     setError(null)
     let authPending = false
@@ -80,10 +83,6 @@ export function useRoom(roomId: string | null, options: UseRoomOptions = {}) {
         return
       }
 
-      const { data: roomData, error: roomError } = await supabaseClient.from('rooms').select(ROOM_SELECT).eq('id', roomId).maybeSingle()
-      if (roomError) throw roomError
-      setRoom((roomData as Room | null) ?? null)
-
       let participantsQuery = supabaseClient
         .from('room_participants')
         .select(PARTICIPANT_SELECT)
@@ -94,10 +93,16 @@ export function useRoom(roomId: string | null, options: UseRoomOptions = {}) {
         participantsQuery = participantsQuery.is('removed_at', null)
       }
 
-      const { data: participantsData, error: participantsError } = await participantsQuery
+      const [roomResult, { data: participantsData, error: participantsError }] = await Promise.all([
+        supabaseClient.from('rooms').select(ROOM_SELECT).eq('id', roomId).maybeSingle(),
+        participantsQuery
+      ])
+      if (roomResult.error) throw roomResult.error
+      setRoom((roomResult.data as Room | null) ?? null)
       if (participantsError) throw participantsError
 
       setParticipants(sortParticipants((((participantsData as unknown) as any[] | null) ?? []).map(normalizeParticipant)))
+      finishTiming()
       hasHydratedRef.current = true
       setConnectionState((value) => (value === 'offline' ? value : 'live'))
     } catch (fetchError) {
@@ -110,19 +115,7 @@ export function useRoom(roomId: string | null, options: UseRoomOptions = {}) {
     }
   }, [includeRemoved, roomId])
 
-  useEffect(() => {
-    const {
-      data: { subscription }
-    } = supabaseClient.auth.onAuthStateChange(() => {
-      void hydrate()
-    })
-
-    void hydrate()
-
-    return () => {
-      subscription.unsubscribe()
-    }
-  }, [hydrate])
+  useRoomSession(hydrate)
 
   useEffect(() => {
     if (!roomId) return

@@ -357,6 +357,9 @@ function TeamCard({ team, winner, onShareTeam }: { team: RankedTeam; winner: Ran
 
       <section className="results-inline-panel">
         <h3 className="section-title">Squad Grid</h3>
+        {squad.some(player => player.matches === 0 && player.performance_score === 70) && (
+          <p className="text-secondary text-sm">Players without IPL data start at 70 under the newcomer rule.</p>
+        )}
         <div className="results-player-grid">
           {squad.map((player) => {
             const tone = getPlayerTone(player)
@@ -367,7 +370,7 @@ function TeamCard({ team, winner, onShareTeam }: { team: RankedTeam; winner: Ran
                   <span>{player.performance_score != null ? formatShortNumber(player.performance_score) : '—'}</span>
                 </div>
                 <div className="results-player-meta">
-                  <span>{formatLabel(player.role)}</span>
+                  <span>{formatLabel(player.role)}{player.matches === 0 && player.performance_score === 70 ? ' (newcomer)' : ''}</span>
                   <span>{player.impact_type ? formatLabel(player.impact_type) : 'No Impact Tag'}</span>
                 </div>
               </div>

@@ -10,8 +10,8 @@ const fontBody = Rajdhani({ subsets: ['latin'], weight: ['400', '500', '600', '7
 const fontMono = JetBrains_Mono({ subsets: ['latin'], weight: ['400', '700'], variable: '--font-mono' })
 
 export const metadata: Metadata = {
-  title: APP_NAME,
-  description: 'Real-time multiplayer franchise cricket auction rooms powered by Supabase.'
+  title: APP_NAME + ' | Play a mock IPL auction with friends',
+  description: 'Host a private T20 cricket auction, bid against friends and compare your best XI. Try a practice auction before signing in.'
 }
 
 const themeInitScript = `

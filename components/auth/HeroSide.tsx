@@ -9,7 +9,7 @@ export function HeroSide() {
     },
     {
       title: 'Real Player Pool',
-      copy: 'Bid on a deep T20 player pool with stylized avatars.'
+      copy: 'Bid on a deep T20 player pool with friends.'
     },
     {
       title: 'Budget Strategy',
@@ -23,8 +23,8 @@ export function HeroSide() {
 
   const mobileHighlights = [
     { label: 'Teams', value: '10' },
-    { label: 'Players', value: '250+' },
-    { label: 'Purse', value: '₹250Cr' }
+    { label: 'Bidding', value: 'Live' },
+    { label: 'Purse', value: '₹100Cr' }
   ]
 
   return (
@@ -38,7 +38,7 @@ export function HeroSide() {
             <div className="auth-hero-copy">
               <p className="hero-eyebrow">Multiplayer Auction Game</p>
               <h1 className="hero-title auth-hero-title">
-                <span className="line-1">T20 Auction</span>
+                <span className="line-1">T20</span>
                 <span className="line-2">Arena</span>
               </h1>
               <p className="hero-desc auth-hero-desc">
@@ -52,11 +52,11 @@ export function HeroSide() {
                 <span className="auth-stat-label">Teams</span>
               </div>
               <div className="auth-stat-card">
-                <span className="auth-stat-value">250+</span>
-                <span className="auth-stat-label">Players</span>
+                <span className="auth-stat-value">Live</span>
+                <span className="auth-stat-label">Bidding</span>
               </div>
               <div className="auth-stat-card">
-                <span className="auth-stat-value">₹250Cr</span>
+                <span className="auth-stat-value">₹100Cr</span>
                 <span className="auth-stat-label">Budget</span>
               </div>
             </section>

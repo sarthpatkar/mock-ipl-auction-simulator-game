@@ -70,7 +70,7 @@ export function AuthForm() {
     },
     {
       title: 'Real Player Pool',
-      copy: 'Bid on a deep T20 player pool with AI avatar art.'
+      copy: 'Bid on a deep T20 player pool across batting and bowling roles.'
     },
     {
       title: 'Budget Strategy',

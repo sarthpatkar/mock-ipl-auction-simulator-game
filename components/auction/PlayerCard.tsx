@@ -71,12 +71,15 @@ export function PlayerCard({ player }: Props) {
           <span className="badge badge-gray">{player.category}</span>
         </div>
         <div className="player-card-meta">
-          <p><span className="player-meta-label">Age</span><span className="player-meta-value">{player.age ?? '—'}</span></p>
+          {player.performance_score != null && player.matches != null ? (
+            <p><span className="player-meta-label">Game rating</span><span className="player-meta-value">{player.performance_score}{player.matches === 0 && ' (newcomer)'}</span></p>
+          ) : (
+            <p><span className="player-meta-label">Age</span><span className="player-meta-value">{player.age ?? '—'}</span></p>
+          )}
           <p><span className="player-meta-label">Nationality</span><span className="player-meta-value">{player.nationality || '—'}</span></p>
           <p><span className="player-meta-label">Batting Style</span><span className="player-meta-value strong">{player.batting_style || '—'}</span></p>
           <p><span className="player-meta-label">Bowling Style</span><span className="player-meta-value strong">{player.bowling_style || '—'}</span></p>
           <p><span className="player-meta-label">Base Price</span><span className="player-meta-value gold">{player.base_price_label || '—'}</span></p>
-          <p><span className="player-meta-label">Spouse</span><span className="player-meta-value">{player.spouse || '—'}</span></p>
         </div>
       </div>
     </div>

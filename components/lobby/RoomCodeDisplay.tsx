@@ -1,5 +1,6 @@
 'use client'
 
+import { invitePath } from '@/lib/room-invite'
 import { useMemo, useState } from 'react'
 
 type Props = { code: string }
@@ -20,13 +21,23 @@ function getAuctionTip(code: string) {
 }
 
 export function RoomCodeDisplay({ code }: Props) {
-  const [copied, setCopied] = useState(false)
+  const [notice, setNotice] = useState('')
   const fact = useMemo(() => getAuctionTip(code), [code])
 
-  const handleCopy = async () => {
-    await navigator.clipboard.writeText(code)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1500)
+  const inviteUrl = () => window.location.origin + invitePath(code)
+  async function copy(link: boolean) {
+    const value = link ? inviteUrl() : code
+    try {
+      await navigator.clipboard.writeText(value)
+      setNotice(link ? 'Invite link copied.' : 'Code copied.')
+    } catch {
+      setNotice('Copy manually: ' + value)
+    }
+  }
+
+  function whatsapp() {
+    const text = 'Join my T20 Arena auction. Room code ' + code + ' ' + inviteUrl()
+    window.open('https://wa.me/?text=' + encodeURIComponent(text), '_blank', 'noopener,noreferrer')
   }
 
   return (
@@ -35,10 +46,15 @@ export function RoomCodeDisplay({ code }: Props) {
       <div className="rc-thala text-gold font-display text-lg tracking-[0.18em] uppercase">Auction Room Live</div>
       <div className="rc-code-wrap">
         <div className="rc-code">{code}</div>
-        <button className={`copy-btn ${copied ? 'copied' : ''}`} onClick={handleCopy}>
-          <span>{copied ? 'Copied!' : 'Copy'}</span>
+        <button className="copy-btn" type="button" onClick={() => void copy(false)}>
+          Copy code
         </button>
       </div>
+      <div className="flex flex-wrap justify-center gap-2 mt-4">
+        <button type="button" className="btn btn-primary" onClick={() => void copy(true)}>Copy invite link</button>
+        <button type="button" className="btn btn-ghost" onClick={whatsapp}>WhatsApp</button>
+      </div>
+      <p role="status" className="text-sm break-all mt-2">{notice}</p>
       <div className="mt-4 rounded-xl border border-[rgba(245,197,24,0.25)] bg-[rgba(245,197,24,0.08)] px-4 py-3">
         <div className="text-[0.65rem] font-mono uppercase tracking-[0.24em] text-gold">Auction Tip</div>
         <p className="mt-2 text-sm text-secondary">{fact}</p>

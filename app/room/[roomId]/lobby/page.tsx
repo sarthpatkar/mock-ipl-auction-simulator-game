@@ -10,6 +10,7 @@ import { UnofficialDisclaimer } from '@/components/shared/UnofficialDisclaimer'
 import { useRoom } from '@/hooks/useRoom'
 import { getRoomMinimumParticipants, getRoomParticipantLimit, isMatchAuctionRoom } from '@/lib/match-auction'
 import { getBrowserSessionUser, supabaseClient } from '@/lib/supabase'
+import { fetchPlayerCatalog } from '@/lib/player-catalog'
 import { buildCategoryQueue, buildRandomQueue } from '@/lib/player-queue'
 import { Match, Player } from '@/types'
 
@@ -51,7 +52,13 @@ export default function LobbyPage() {
 
   const isAdmin = room?.admin_id === userId
   const isMatchRoom = isMatchAuctionRoom(room)
-  const startDisabled = !isAdmin || (participants?.length ?? 0) < minimumParticipants || (isMatchRoom && (participants?.length ?? 0) !== 2)
+  const version = room?.settings.roster_version
+  useEffect(() => {
+    if (version === '2027-v1') void fetchPlayerCatalog(version).catch(() => {
+      // The start action retries and presents any persistent error.
+    })
+  }, [version])
+  const startDisabled = (isMatchRoom && !roomMatch) || !isAdmin || (participants?.length ?? 0) < minimumParticipants || (isMatchRoom && (participants?.length ?? 0) !== 2)
 
   useEffect(() => {
     if (!room?.match_id || !isMatchRoom) {
@@ -136,17 +143,15 @@ export default function LobbyPage() {
       lobbyAudioRef.current.currentTime = 0
     }
     setStartError(null)
-    const playerQuery = supabaseClient.from('players').select('id, role, category, team_code')
-    const playerRequest =
-      isMatchRoom && roomMatch
-        ? playerQuery.in('team_code', [roomMatch.team_a_code, roomMatch.team_b_code])
-        : playerQuery
-    const { data: players, error: playersError } = await playerRequest
-    if (playersError) {
-      setStartError(playersError.message)
+    if (isMatchRoom && !roomMatch) return
+    let typedPlayers: Player[]
+    try {
+      const teams = isMatchRoom && roomMatch ? [roomMatch.team_a_code, roomMatch.team_b_code] : undefined
+      typedPlayers = Object.values(await fetchPlayerCatalog(version, teams))
+    } catch (error) {
+      setStartError(error instanceof Error ? error.message : 'Unable to load the player pool. Please retry.')
       return
     }
-    const typedPlayers = (players as Player[] | null) ?? []
     if (typedPlayers.length === 0) {
       setStartError('Players table is empty. Run: npm run seed:players')
       return
@@ -222,9 +227,8 @@ export default function LobbyPage() {
     }
     const targetSession = sessionId || existing?.id
     if (targetSession) {
-      const { data: result, error } = await supabaseClient.rpc('advance_to_next_player', {
-        p_auction_session_id: targetSession,
-        p_admin_user_id: room.admin_id
+      const { data: result, error } = await supabaseClient.rpc('auction_action', {
+        p_session: targetSession, p_action: 'start', p_round: 1, p_player: null, p_deadline: null
       })
       if (error) {
         setStartError(error.message)

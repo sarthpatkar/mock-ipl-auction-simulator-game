@@ -2,9 +2,11 @@
 
 import { useEffect, useRef, useState } from 'react'
 
-export function useTimer(endsAt: string | null, onExpire?: (endsAt: string) => void) {
+export function useTimer(endsAt: string | null, onExpire?: (endsAt: string) => void, clockOffset = 0) {
   const [remaining, setRemaining] = useState(0)
   const expiredRef = useRef<string | null>(null)
+  const callback = useRef(onExpire)
+  useEffect(() => { callback.current = onExpire }, [onExpire])
 
   useEffect(() => {
     if (!endsAt) {
@@ -12,30 +14,30 @@ export function useTimer(endsAt: string | null, onExpire?: (endsAt: string) => v
       return
     }
 
+    const deadline = Date.parse(endsAt) - clockOffset
+    if (!Number.isFinite(deadline)) {
+      setRemaining(0)
+      return
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
     const syncRemaining = () => {
-      const diff = new Date(endsAt).getTime() - Date.now()
+      const diff = deadline - Date.now()
       const seconds = Math.max(0, Math.ceil(diff / 1000))
       setRemaining(seconds)
 
       if (seconds === 0 && expiredRef.current !== endsAt) {
         expiredRef.current = endsAt
-        onExpire?.(endsAt)
+        callback.current?.(endsAt)
       }
 
-      return seconds
+      // Align with the next visible second and correct for background tab throttling.
+      if (seconds > 0) timer = setTimeout(syncRemaining, Math.max(1, diff - (seconds - 1) * 1000))
     }
 
     syncRemaining()
 
-    const interval = setInterval(() => {
-      const seconds = syncRemaining()
-      if (seconds === 0) {
-        clearInterval(interval)
-      }
-    }, 100)
-
-    return () => clearInterval(interval)
-  }, [endsAt, onExpire])
+    return () => clearTimeout(timer)
+  }, [endsAt, clockOffset])
 
   return {
     remaining,

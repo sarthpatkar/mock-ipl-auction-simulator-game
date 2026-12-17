@@ -5,6 +5,7 @@ export type MatchStatus = 'upcoming' | 'live' | 'completed' | 'abandoned' | 'can
 export type MatchAuctionResultStatus = 'provisional' | 'waiting_for_match' | 'match_live' | 'final_ready' | 'match_abandoned'
 
 export type RoomSettings = {
+  roster_version?: '2026' | '2027-v1'
   budget: number
   squad_size: number
   timer_seconds: number
@@ -211,6 +212,7 @@ export type SquadPlayer = {
 }
 
 export type AuctionLiveState = {
+  revision: number
   auction_session_id: UUID
   room_id: UUID
   current_player_id: UUID | null

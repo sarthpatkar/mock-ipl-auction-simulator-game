@@ -1,304 +1,205 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { getBrowserSessionUser, supabaseClient } from '@/lib/supabase'
+import { useRoomSession } from '@/hooks/useRoomSession'
+import { startTiming } from '@/lib/load-timing'
+import { supabaseClient } from '@/lib/supabase'
 import { AuctionLiveState, Bid, Room, RoomParticipant, SquadPlayer } from '@/types'
 
 export type RealtimeStatus = 'connecting' | 'live' | 'degraded' | 'offline'
 
-const ROOM_SELECT = 'id, code, name, admin_id, auction_mode, match_id, status, settings, results_reveal_at, created_at'
-const LIVE_STATE_SELECT = [
-  'auction_session_id',
-  'room_id',
-  'current_player_id',
-  'current_price',
-  'highest_bidder_id',
-  'ends_at',
-  'status',
-  'round_number',
-  'round_label',
-  'active_bidders',
-  'skipped_bidders',
-  'paused_remaining_ms',
-  'completed_count',
-  'queue_count',
-  'updated_at'
-].join(', ')
-const BID_SELECT = 'id, auction_session_id, player_id, bidder_id, amount, created_at'
-const PARTICIPANT_SELECT =
-  'id, room_id, user_id, team_name, budget_remaining, squad_count, joined_at, accelerated_round_submitted_at, match_finish_confirmed_at, removed_at, removed_by_user_id, removal_reason, owner_profile:profiles!room_participants_user_id_fkey(username)'
-const SQUAD_SELECT = 'id, room_id, participant_id, player_id, price_paid, acquired_at'
-
-function getErrorMessage(error: unknown, fallback: string) {
-  if (error instanceof Error && error.message) return error.message
-  if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string') return error.message
-  return fallback
+type Board = {
+  room: Room
+  auction: AuctionLiveState | null
+  participants: RoomParticipant[]
+  squads: SquadPlayer[]
+  player_queue: string[]
+  bids: Bid[]
+  server_ms: number
 }
 
-function normalizeParticipant(row: any): RoomParticipant {
-  const profileValue = Array.isArray(row?.owner_profile) ? row.owner_profile[0] ?? null : row?.owner_profile ?? null
-  return {
-    ...row,
-    profiles: profileValue ? { username: profileValue.username } : null
-  } as RoomParticipant
-}
-
-function mergeById<T extends { id: string }>(rows: T[], incoming: T) {
-  const index = rows.findIndex((row) => row.id === incoming.id)
-  if (index === -1) return [...rows, incoming]
+function merge<T extends { id: string }>(rows: T[], incoming: T) {
+  const index = rows.findIndex(row => row.id === incoming.id)
+  if (index < 0) return [...rows, incoming]
   const next = [...rows]
-  next[index] = { ...next[index], ...incoming }
+  next[index] = { ...rows[index], ...incoming }
   return next
 }
 
-function removeById<T extends { id: string }>(rows: T[], id: string) {
-  return rows.filter((row) => row.id !== id)
-}
-
-function sortParticipants(rows: RoomParticipant[]) {
-  return [...rows].sort((left, right) => new Date(left.joined_at).getTime() - new Date(right.joined_at).getTime())
-}
-
 export function useAuction(roomId: string | null) {
-  const [room, setRoom] = useState<Room | null>(null)
-  const [auction, setAuction] = useState<AuctionLiveState | null>(null)
-  const [bidHistory, setBidHistory] = useState<Bid[]>([])
-  const [participants, setParticipants] = useState<RoomParticipant[]>([])
-  const [squads, setSquads] = useState<SquadPlayer[]>([])
+  const [board, setBoard] = useState<Board | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [connectionState, setConnectionState] = useState<RealtimeStatus>('connecting')
-  const hasHydratedRef = useRef(false)
-  const priorConnectionRef = useRef<RealtimeStatus>('connecting')
-
-  const fetchParticipantSnapshot = useCallback(async (participantId: string) => {
-    const { data, error: participantError } = await supabaseClient
-      .from('room_participants')
-      .select(PARTICIPANT_SELECT)
-      .eq('id', participantId)
-      .is('removed_at', null)
-      .maybeSingle()
-
-    if (participantError) throw participantError
-    return data ? normalizeParticipant(data) : null
-  }, [])
+  const [clockOffset, setClockOffset] = useState(0)
+  const [attempt, setAttempt] = useState(0)
+  const [denied, setDenied] = useState(false)
+  const subscribed = useRef(false)
+  const generation = useRef(0)
+  const changes = useRef(0)
+  const revision = useRef(-1)
+  const sessionId = board?.auction?.auction_session_id
+  const invalidate = useCallback(() => { generation.current++ }, [])
 
   const hydrate = useCallback(async () => {
     if (!roomId) return
-
+    const request = ++generation.current
+    const finishTiming = startTiming('auction')
     setLoading(true)
+    setConnectionState('connecting')
     setError(null)
-    let authPending = false
-
+    setDenied(false)
     try {
-      const sessionUser = await getBrowserSessionUser()
-      if (!sessionUser) {
-        authPending = true
-        setConnectionState('connecting')
+      // A change while reading may include a debit, sale or bid in another table.
+      // Never publish a partial or older snapshot over a newer event.
+      for (let i = 0; i < 4; i++) {
+        const before = changes.current
+        const start = Date.now()
+        const { data, error } = await supabaseClient.rpc('auction_snapshot', { p_room_id: roomId })
+          .abortSignal(AbortSignal.timeout(8000))
+        if (generation.current !== request) return
+        if (error) throw new Error(error.message)
+        if (!data) {
+          setBoard(null)
+          setDenied(true)
+          throw new Error('This room is unavailable or you are no longer a participant.')
+        }
+        const next = data as Board
+        if (before !== changes.current || (next.auction?.revision ?? 0) < revision.current) continue
+        revision.current = next.auction?.revision ?? 0
+        setClockOffset(Math.round(next.server_ms - (start + Date.now()) / 2))
+        setBoard(next)
+        finishTiming()
+        if (subscribed.current && next.auction) setConnectionState('live')
         return
       }
-
-      const { data: roomData, error: roomError } = await supabaseClient.from('rooms').select(ROOM_SELECT).eq('id', roomId).maybeSingle()
-      if (roomError) throw roomError
-      setRoom((roomData as Room | null) ?? null)
-
-      const [
-        { data: liveStateData, error: liveStateError },
-        { data: participantsData, error: participantsError },
-        { data: squadsData, error: squadsError }
-      ] = await Promise.all([
-        supabaseClient.from('auction_live_state').select(LIVE_STATE_SELECT).eq('room_id', roomId).maybeSingle(),
-        supabaseClient.from('room_participants').select(PARTICIPANT_SELECT).eq('room_id', roomId).is('removed_at', null).order('joined_at', { ascending: true }),
-        supabaseClient.from('squad_players').select(SQUAD_SELECT).eq('room_id', roomId)
-      ])
-
-      if (liveStateError) throw liveStateError
-      if (participantsError) throw participantsError
-      if (squadsError) throw squadsError
-
-      const liveAuction = (liveStateData as AuctionLiveState | null) ?? null
-
-      setAuction(liveAuction)
-      setParticipants(sortParticipants((((participantsData as unknown) as any[] | null) ?? []).map(normalizeParticipant)))
-      setSquads((squadsData as SquadPlayer[] | null) ?? [])
-
-      if (liveAuction?.auction_session_id) {
-        const { data: bidsData, error: bidsError } = await supabaseClient
-          .from('bids')
-          .select(BID_SELECT)
-          .eq('auction_session_id', liveAuction.auction_session_id)
-          .order('created_at', { ascending: false })
-          .limit(50)
-
-        if (bidsError) throw bidsError
-        setBidHistory((bidsData as Bid[] | null) ?? [])
-      } else {
-        setBidHistory([])
-      }
-
-      hasHydratedRef.current = true
-      setConnectionState((value) => (value === 'offline' ? value : 'live'))
-    } catch (fetchError) {
-      setError(getErrorMessage(fetchError, 'Failed to load live auction state'))
-      setConnectionState((value) => (value === 'offline' ? value : 'degraded'))
+      throw new Error('The board changed during sync. Reconnecting…')
+    } catch (cause) {
+      if (generation.current !== request) return
+      setError(cause instanceof Error ? cause.message : 'Unable to load the auction.')
+      setConnectionState('degraded')
     } finally {
-      if (!authPending) {
-        setLoading(false)
-      }
+      if (generation.current === request) setLoading(false)
     }
   }, [roomId])
 
   useEffect(() => {
-    const {
-      data: { subscription }
-    } = supabaseClient.auth.onAuthStateChange(() => {
-      void hydrate()
-    })
+    setBoard(null)
+    revision.current = -1
+    setLoading(true)
+    return invalidate
+  }, [invalidate, roomId])
 
-    void hydrate()
-
-    return () => {
-      subscription.unsubscribe()
-    }
-  }, [hydrate])
+  useRoomSession(hydrate)
 
   useEffect(() => {
     if (!roomId) return
-
+    if (!sessionId) {
+      window.addEventListener('online', hydrate)
+      return () => window.removeEventListener('online', hydrate)
+    }
+    let active = true
+    const offline = () => {
+      invalidate()
+      subscribed.current = false
+      setLoading(false)
+      setConnectionState('offline')
+    }
+    const retry = () => setAttempt(n => n + 1)
+    const resume = () => {
+      if (document.visibilityState === 'visible') {
+        if (subscribed.current) void hydrate()
+        else retry()
+      }
+    }
+    const filter = 'room_id=eq.' + roomId
     setConnectionState('connecting')
-
-    const channel = supabaseClient
-      .channel(`auction-room:${roomId}:${auction?.auction_session_id ?? 'pending'}`)
-      .on(
-        'postgres_changes',
-        { event: 'UPDATE', schema: 'public', table: 'rooms', filter: `id=eq.${roomId}` },
-        (payload) => {
-          setRoom((prev) => ({ ...(prev ?? {}), ...(payload.new as Room) } as Room))
+    const channel = supabaseClient.channel('auction-room:' + roomId + ':' + sessionId + ':' + attempt)
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'rooms', filter: 'id=eq.' + roomId }, payload => {
+        if (!active) return
+        changes.current++
+        setBoard(b => b && ({ ...b, room: { ...b.room, ...payload.new } }))
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'auction_live_state', filter }, payload => {
+        if (!active) return
+        const next = payload.new as AuctionLiveState
+        if (payload.eventType === 'DELETE' || next.auction_session_id !== sessionId) {
+          revision.current = -1
+          void hydrate()
+          return
         }
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'auction_live_state', filter: `room_id=eq.${roomId}` },
-        (payload) => {
-          if (payload.eventType === 'DELETE') {
-            setAuction(null)
-            setBidHistory([])
-            return
-          }
-
-          const next = payload.new as AuctionLiveState
-          setAuction((prev) => ({ ...(prev ?? next), ...next }))
+        if (next.revision <= revision.current) return
+        if (next.revision > revision.current + 1) {
+          void hydrate()
+          return
         }
-      )
-      .on(
-        'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'bids', filter: `auction_session_id=eq.${auction?.auction_session_id ?? ''}` },
-        (payload) => {
-          const incoming = payload.new as Bid
-          setBidHistory((prev) => {
-            if (prev.some((bid) => bid.id === incoming.id)) return prev
-            return [incoming, ...prev].slice(0, 50)
-          })
+        revision.current = next.revision
+        changes.current++
+        setBoard(b => b && ({ ...b, auction: next }))
+      })
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'bids', filter: 'auction_session_id=eq.' + sessionId }, payload => {
+        if (!active) return
+        const bid = payload.new as Bid
+        changes.current++
+        setBoard(b => !b || b.bids.some(row => row.id === bid.id) ? b : { ...b, bids: [bid,...b.bids].slice(0,50) })
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'room_participants', filter }, payload => {
+        if (!active) return
+        if (payload.eventType !== 'UPDATE') {
+          void hydrate()
+          return
         }
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'room_participants', filter: `room_id=eq.${roomId}` },
-        async (payload) => {
-          try {
-            if (payload.eventType === 'DELETE') {
-              const oldRow = payload.old as { id: string }
-              setParticipants((prev) => removeById(prev, oldRow.id))
-              return
-            }
-
-            const row = normalizeParticipant(payload.new)
-            if (row.removed_at) {
-              setParticipants((prev) => removeById(prev, row.id))
-              return
-            }
-
-            if (payload.eventType === 'INSERT') {
-              const snapshot = await fetchParticipantSnapshot(row.id)
-              if (!snapshot) return
-              setParticipants((prev) => sortParticipants(mergeById(prev, snapshot)))
-              return
-            }
-
-            setParticipants((prev) =>
-              sortParticipants(
-                mergeById(
-                  prev,
-                  ({
-                    ...prev.find((participant) => participant.id === row.id),
-                    ...row
-                  } as RoomParticipant)
-                )
-              )
-            )
-          } catch (participantError) {
-            setError(getErrorMessage(participantError, 'Failed to sync participants'))
-          }
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'squad_players', filter: `room_id=eq.${roomId}` },
-        (payload) => {
-          if (payload.eventType === 'DELETE') {
-            const oldRow = payload.old as { id: string }
-            setSquads((prev) => removeById(prev, oldRow.id))
-            return
-          }
-
-          const row = payload.new as SquadPlayer
-          setSquads((prev) => mergeById(prev, row))
-        }
-      )
-      .subscribe((status) => {
-        const previous = priorConnectionRef.current
-        priorConnectionRef.current = status === 'SUBSCRIBED' ? 'live' : previous
-
+        changes.current++
+        const row = payload.new as RoomParticipant
+        setBoard(b => b && ({ ...b, participants: row.removed_at
+          ? b.participants.filter(p => p.id !== row.id) : merge(b.participants, row) }))
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'squad_players', filter }, payload => {
+        if (!active) return
+        changes.current++
+        setBoard(b => b && ({ ...b, squads: payload.eventType === 'DELETE'
+          ? b.squads.filter(s => s.id !== payload.old.id) : merge(b.squads, payload.new as SquadPlayer) }))
+      })
+      .subscribe(status => {
+        if (!active) return
         if (status === 'SUBSCRIBED') {
-          setConnectionState('live')
-          setError(null)
-          if (hasHydratedRef.current && previous !== 'live') {
-            void hydrate()
-          }
-          return
-        }
-
-        if (status === 'CHANNEL_ERROR') {
-          setConnectionState('degraded')
-          setError((value) => value ?? 'Realtime subscription failed. Check that required tables are enabled for Supabase Realtime.')
-          priorConnectionRef.current = 'degraded'
-          return
-        }
-
-        if (status === 'TIMED_OUT' || status === 'CLOSED') {
-          setConnectionState('offline')
-          setError((value) => value ?? 'Realtime connection lost. Reconnecting…')
-          priorConnectionRef.current = 'offline'
+          subscribed.current = true
+          // Close the interval between the first snapshot and the channel joining.
+          void hydrate()
+        } else {
+          offline()
         }
       })
-
+    window.addEventListener('offline', offline)
+    window.addEventListener('online', retry)
+    document.addEventListener('visibilitychange', resume)
     return () => {
-      supabaseClient.removeChannel(channel)
+      active = false
+      subscribed.current = false
+      window.removeEventListener('offline', offline)
+      window.removeEventListener('online', retry)
+      document.removeEventListener('visibilitychange', resume)
+      void supabaseClient.removeChannel(channel)
     }
-  }, [auction?.auction_session_id, fetchParticipantSnapshot, hydrate, roomId])
+  }, [attempt, hydrate, invalidate, roomId, sessionId])
 
-  const isStale = false
+  const refetch = useCallback(async () => {
+    if (sessionId && !subscribed.current) setAttempt(n => n + 1)
+    else await hydrate()
+  }, [hydrate, sessionId])
+
+  useEffect(() => {
+    if (denied || loading || connectionState === 'live' || !navigator.onLine) return
+    const delay = sessionId && connectionState === 'connecting' ? 12000 : 4000
+    const timer = window.setTimeout(() => void refetch(), delay)
+    return () => window.clearTimeout(timer)
+  }, [denied, loading, connectionState, refetch, sessionId, attempt])
 
   return {
-    room,
-    auction,
-    bidHistory,
-    participants,
-    squads,
-    loading,
-    error,
-    connectionState,
-    isStale,
-    refetch: hydrate
+    room: board?.room ?? null, auction: board?.auction ?? null,
+    playerQueue: board?.player_queue ?? [],
+    participants: board?.participants ?? [], squads: board?.squads ?? [], bidHistory: board?.bids ?? [],
+    error, loading, connectionState, clockOffset, refetch,
+    isStale: loading || connectionState !== 'live'
   }
 }

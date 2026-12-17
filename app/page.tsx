@@ -7,6 +7,8 @@ import { getBrowserSessionUser, supabaseClient } from '@/lib/supabase'
 import { createRoomWithAdmin, DEFAULT_ROOM_SETTINGS, MATCH_AUCTION_DEFAULT_SETTINGS, fetchUserRooms } from '@/lib/room-client'
 import { fetchAvailableMatches, fetchMatchesByIds } from '@/lib/match-client'
 import { MATCH_AUCTION_MODE, MATCH_ROOM_BUDGET_OPTIONS, MATCH_ROOM_SQUAD_OPTIONS } from '@/lib/match-auction'
+import { Landing } from '@/components/home/Landing'
+import { takeAction, validRoomCode } from '@/lib/room-invite'
 import { ActionCard } from '@/components/home/ActionCard'
 import { AuctionModeSelector } from '@/components/home/AuctionModeSelector'
 import { MatchAuctionFields } from '@/components/home/MatchAuctionFields'
@@ -18,6 +20,7 @@ import { AuctionMode, Match, MatchAuctionResult, Room } from '@/types'
 
 export default function HomePage() {
   const router = useRouter()
+  const [invite, setInvite] = useState('')
   const [userInitial, setUserInitial] = useState('U')
   const [rooms, setRooms] = useState<Room[]>([])
   const [counts, setCounts] = useState<Record<string, number>>({})
@@ -55,15 +58,20 @@ export default function HomePage() {
         const currentUser = await getBrowserSessionUser()
         if (!active) return
 
-        if (!currentUser) {
-          router.replace('/auth/login')
-          return
+        if (!currentUser) return
+        const action = takeAction()
+        if (action === 'create') setCreateOpen(true)
+        if (validRoomCode(action)) {
+          setJoinCode(action)
+          setJoinOpen(true)
         }
 
         void ensureUserProfile(currentUser, supabaseClient).catch(() => {})
         setUserId(currentUser.id)
         const email = currentUser.email || 'U'
         setUserInitial(email.charAt(0).toUpperCase())
+      } catch {
+        if (active) setError('Sign-in is temporarily unavailable. You can still try the practice auction.')
       } finally {
         if (active) setInitializing(false)
       }
@@ -73,6 +81,21 @@ export default function HomePage() {
       active = false
     }
   }, [router])
+
+  useEffect(() => {
+    function readInvite() {
+      const code = new URLSearchParams(window.location.hash.slice(1)).get('join') || ''
+      setInvite(validRoomCode(code) ? code : '')
+      if (!userId || !validRoomCode(code)) return
+      setCreateOpen(false)
+      setJoinCode(code)
+      setJoinOpen(true)
+      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
+    }
+    readInvite()
+    window.addEventListener('hashchange', readInvite)
+    return () => window.removeEventListener('hashchange', readInvite)
+  }, [userId])
 
   const fetchRooms = useCallback(async () => {
     if (!userId) return
@@ -227,7 +250,6 @@ export default function HomePage() {
       setSelectedMatchId('')
       setMatchBudget(MATCH_ROOM_BUDGET_OPTIONS[0])
       setMatchSquadSize(MATCH_ROOM_SQUAD_OPTIONS[0])
-      await fetchRooms()
       router.push(`/room/${result.room_id}/lobby`)
     } catch (createError) {
       setError(createError instanceof Error ? createError.message : 'Failed to create room')
@@ -259,7 +281,6 @@ export default function HomePage() {
       setJoinOpen(false)
       setJoinCode('')
       setJoinTeam('')
-      await fetchRooms()
       router.push(`/room/${data.room_id}/lobby`)
     } catch (joinError) {
       setError(joinError instanceof Error ? joinError.message : 'Failed to join room')
@@ -301,6 +322,8 @@ export default function HomePage() {
     return `${filteredRooms.length} rooms`
   }, [filteredRooms.length, initializing, roomsLoading])
 
+  if (!userId) return <Landing invite={invite} error={error} />
+
   return (
     <div className="home-page screen page-with-navbar">
       <PageNavbar
@@ -333,7 +356,7 @@ export default function HomePage() {
       />
 
       <div className="home-hero">
-        <p className="home-hero-sub">Season 2026 · Franchise Mode</p>
+        <p className="home-hero-sub">Franchise Mode</p>
         <h1 className="home-hero-title">
           BUILD YOUR <em>DREAM TEAM</em>
         </h1>
@@ -420,7 +443,7 @@ export default function HomePage() {
                 <input
                   className="input-field"
                   type="text"
-                  placeholder="e.g. Mumbai Friends Auction 2026"
+                  placeholder="e.g. Mumbai Friends Auction 2027"
                   value={roomName}
                   onChange={(event) => setRoomName(event.target.value)}
                 />
@@ -472,6 +495,7 @@ export default function HomePage() {
                   className="input-field font-mono"
                   type="text"
                   placeholder="e.g. 7492816"
+                  inputMode="numeric"
                   value={joinCode}
                   onChange={(event) => setJoinCode(event.target.value.replace(/\D/g, ''))}
                   maxLength={7}

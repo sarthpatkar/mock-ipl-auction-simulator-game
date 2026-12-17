@@ -38,6 +38,7 @@ export async function POST(request: Request) {
     const { data: players, error: playersError } = await service
       .from('players')
       .select('id, name, team_code, role')
+      .eq('roster_version', match.season?.includes('2027') ? '2027-v1' : '2026')
       .in('team_code', [match.team_a_code, match.team_b_code])
 
     if (playersError) throw playersError

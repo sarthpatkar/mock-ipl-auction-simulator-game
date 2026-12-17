@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useMemo, useState } from 'react'
-import { fetchPlayersByTeamCodes } from '@/lib/player-catalog'
+import { fetchPlayerCatalog } from '@/lib/player-catalog'
 import { supabaseClient } from '@/lib/supabase'
 import type { ParseAttemptDiagnostic, ParsedMatchStatRow } from '@/lib/scorecard-parser'
 import { Match, Player } from '@/types'
@@ -119,7 +119,7 @@ export function MatchResultsAdminClient() {
     }
 
     let active = true
-    void fetchPlayersByTeamCodes([selectedMatch.team_a_code, selectedMatch.team_b_code], 'id, name, team_code, role')
+    void fetchPlayerCatalog(selectedMatch.season?.includes('2027') ? '2027-v1' : '2026', [selectedMatch.team_a_code, selectedMatch.team_b_code])
       .then((map) => {
         if (!active) return
         setPlayers(Object.values(map))

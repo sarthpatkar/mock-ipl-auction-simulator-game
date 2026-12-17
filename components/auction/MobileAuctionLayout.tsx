@@ -4,7 +4,6 @@ import Image from 'next/image'
 import { memo, useCallback, useEffect, useMemo, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import type { RealtimeStatus } from '@/hooks/useAuction'
-import { useTimer } from '@/hooks/useTimer'
 import { AdminControls } from '@/components/auction/AdminControls'
 import { BidActions } from '@/components/auction/BidActions'
 import { formatAuctionStatus, formatPrice, formatRole, getTeamThemeClass, getTeamThemeStyle, isInternalPlayerImageUrl } from '@/lib/auction-helpers'
@@ -24,7 +23,7 @@ type Props = {
   me: RoomParticipant | undefined
   soundEnabled: boolean
   onToggleSound: () => void
-  onExpire: (endsAt: string) => void | Promise<void>
+  remaining: number
   screenLoading: boolean
   screenError: string | null
   connectionState: RealtimeStatus
@@ -35,29 +34,6 @@ type Props = {
 
 function formatCompactPurse(value: number) {
   return formatPrice(value).replace(/^₹/, '').replace(' Cr', ' cr').replace('L', 'L')
-}
-
-function useExpiryFlag(endsAt: string | null, status?: AuctionLiveState['status']) {
-  const [expired, setExpired] = useState(false)
-
-  useEffect(() => {
-    if (!endsAt || status !== 'live') {
-      setExpired(false)
-      return
-    }
-
-    const ms = new Date(endsAt).getTime() - Date.now()
-    if (ms <= 0) {
-      setExpired(true)
-      return
-    }
-
-    setExpired(false)
-    const timeout = window.setTimeout(() => setExpired(true), ms)
-    return () => window.clearTimeout(timeout)
-  }, [endsAt, status])
-
-  return expired
 }
 
 function MobilePlayerMedia({ player }: { player: Player | null }) {
@@ -107,7 +83,9 @@ const MobilePlayerIdentity = memo(function MobilePlayerIdentity({ player }: { pl
   const primaryDetailItems = [
     ['Role', formatRole(player.role)],
     ['Category', player.category],
-    ['Age', player.age ?? '—']
+    player.performance_score != null && player.matches != null
+      ? ['Game rating', String(player.performance_score) + (player.matches === 0 ? ' (newcomer)' : '')]
+      : ['Age', player.age ?? '—']
   ]
 
   const middleDetailItems = [
@@ -118,7 +96,6 @@ const MobilePlayerIdentity = memo(function MobilePlayerIdentity({ player }: { pl
   const secondaryDetailItems = [
     ['Batting', player.batting_style || '—'],
     ['Bowling', player.bowling_style || '—'],
-    ['Spouse', player.spouse || '—']
   ]
 
   return (
@@ -184,20 +161,19 @@ const MobileCurrentBidAndTimer = memo(function MobileCurrentBidAndTimer({
   currentPlayer,
   highestBidder,
   timerSeconds,
-  onExpire
+  remaining
 }: {
   auction: AuctionLiveState
   currentPlayer: Player | null
   highestBidder: RoomParticipant | undefined
   timerSeconds: number
-  onExpire: (endsAt: string) => void | Promise<void>
+  remaining: number
 }) {
   const pausedRemaining = useMemo(() => {
     if (!auction.paused_remaining_ms) return 0
     return Math.max(0, Math.ceil(auction.paused_remaining_ms / 1000))
   }, [auction.paused_remaining_ms])
 
-  const { remaining } = useTimer(auction.status === 'live' ? auction.ends_at ?? null : null, onExpire)
   const seconds = auction.status === 'paused' ? pausedRemaining : remaining
   const safeSeconds = Math.max(0, seconds)
   const timerProgress = timerSeconds > 0 ? Math.max(0, Math.min(1, safeSeconds / timerSeconds)) : 0
@@ -326,6 +302,9 @@ const MobileBottomActionBar = memo(function MobileBottomActionBar({
   room,
   auction,
   me,
+  stale,
+  onRefetch,
+  isExpired,
   squadLimit,
   skipTargetCount,
   effectiveSkippedBidderIds
@@ -333,19 +312,23 @@ const MobileBottomActionBar = memo(function MobileBottomActionBar({
   room: Room | null
   auction: AuctionLiveState
   me: RoomParticipant
+  stale: boolean
+  onRefetch: Props['onRefetch']
+  isExpired: boolean
   squadLimit: number
   skipTargetCount: number
   effectiveSkippedBidderIds: string[]
 }) {
-  const isExpired = useExpiryFlag(auction.ends_at ?? null, auction.status)
 
   return (
     <div className="mobile-auction-actionbar">
       <div className="mobile-auction-actionbar-inner">
         <BidActions
-          auctionSessionId={auction.auction_session_id}
+          key={auction.current_player_id}
+          auction={auction}
+          stale={stale}
+          onRefetch={onRefetch}
           auctionMode={room?.auction_mode}
-          participantId={me.id}
           currentPrice={auction.current_price}
           hasHighestBid={Boolean(auction.highest_bidder_id)}
           budgetRemaining={me.budget_remaining}
@@ -407,7 +390,7 @@ export function MobileAuctionLayout({
   me,
   soundEnabled,
   onToggleSound,
-  onExpire,
+  remaining,
   screenLoading,
   screenError,
   connectionState,
@@ -581,7 +564,7 @@ export function MobileAuctionLayout({
             currentPlayer={currentPlayer}
             highestBidder={highestBidder}
             timerSeconds={room?.settings.timer_seconds || 15}
-            onExpire={onExpire}
+            remaining={remaining}
           />
         )}
       </div>
@@ -681,6 +664,9 @@ export function MobileAuctionLayout({
 
       {auction && me && (
         <MobileBottomActionBar
+          stale={isStale}
+          onRefetch={onRefetch}
+          isExpired={remaining <= 0}
           room={room}
           auction={auction}
           me={me}
