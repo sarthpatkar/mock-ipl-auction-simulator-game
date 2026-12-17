@@ -4,11 +4,16 @@ import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { PageNavbar } from '@/components/shared/PageNavbar'
 import { UnofficialDisclaimer } from '@/components/shared/UnofficialDisclaimer'
-import { createRoomWithAdmin, DEFAULT_ROOM_SETTINGS, MATCH_AUCTION_DEFAULT_SETTINGS } from '@/lib/room-client'
+import {
+  createRoomWithAdmin,
+  DEFAULT_ROOM_SETTINGS,
+  LEGENDS_AUCTION_DEFAULT_SETTINGS,
+  MATCH_AUCTION_DEFAULT_SETTINGS
+} from '@/lib/room-client'
 import { AuctionModeSelector } from '@/components/home/AuctionModeSelector'
 import { MatchAuctionFields } from '@/components/home/MatchAuctionFields'
 import { fetchAvailableMatches } from '@/lib/match-client'
-import { MATCH_AUCTION_MODE, MATCH_ROOM_BUDGET_OPTIONS, MATCH_ROOM_SQUAD_OPTIONS } from '@/lib/match-auction'
+import { LEGENDS_AUCTION_MODE, MATCH_AUCTION_MODE, MATCH_ROOM_BUDGET_OPTIONS, MATCH_ROOM_SQUAD_OPTIONS } from '@/lib/match-auction'
 import { AuctionMode, Match } from '@/types'
 
 export default function CreateRoomPage() {
@@ -54,17 +59,21 @@ export default function CreateRoomPage() {
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
     setError(null)
+
     setLoading(true)
 
     try {
       const isMatchAuction = auctionMode === MATCH_AUCTION_MODE
+      const isLegendsAuction = auctionMode === LEGENDS_AUCTION_MODE
       const settings = isMatchAuction
         ? {
             ...MATCH_AUCTION_DEFAULT_SETTINGS,
             budget,
             squad_size: squadSize
           }
-        : DEFAULT_ROOM_SETTINGS
+        : isLegendsAuction
+          ? LEGENDS_AUCTION_DEFAULT_SETTINGS
+          : DEFAULT_ROOM_SETTINGS
 
       const result = await createRoomWithAdmin(name, teamName, {
         auctionMode,

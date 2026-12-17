@@ -1,13 +1,13 @@
 'use client'
 
-import { startTiming } from '@/lib/load-timing'
 import { CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useParams, useRouter } from 'next/navigation'
 import { useAuction } from '@/hooks/useAuction'
-import { useAuctionTransitions } from '@/hooks/useAuctionTransitions'
 import { useTimer } from '@/hooks/useTimer'
-import { fetchPlayerCatalog } from '@/lib/player-catalog'
-import { MATCH_AUCTION_MODE } from '@/lib/match-auction'
+import { SEASON_2027_POOL } from '@/lib/match-auction'
+import { AUCTION_PLAYER_COLUMNS, fetchPlayerCatalog, fetchPlayersByTeamCodes } from '@/lib/player-catalog'
+import { LEGENDS_AUCTION_MODE, LEGENDS_PLAYER_POOL, MATCH_AUCTION_MODE, SEASON_PLAYER_POOL } from '@/lib/match-auction'
+import { realtimeFeatureFlags } from '@/lib/realtime-flags'
 import { getBrowserSessionUser, supabaseClient } from '@/lib/supabase'
 import { Player, RoomParticipant } from '@/types'
 import { PlayerCard } from '@/components/auction/PlayerCard'
@@ -26,6 +26,24 @@ import { formatAuctionStatus, formatPrice, formatRolePlural, getTeamThemeStyle }
 const SOUND_STORAGE_KEY = 'auction:sound-enabled'
 const HIGH_BID_ALERT_THRESHOLD = 15 * 10_000_000
 const MARQUEE_BID_SONG_THRESHOLD = 25 * 10_000_000
+const CRON_BACKUP_FINALIZE_DELAY_MS = 1200
+const CRON_BACKUP_ADVANCE_DELAY_MS = 2000
+
+function buildFinalizeIdempotencyKey(auctionSessionId: string, playerId: string, endsAt: string) {
+  return `client-finalize:${auctionSessionId}:${playerId}:${new Date(endsAt).getTime()}`
+}
+
+function buildAdvanceIdempotencyKey(auctionSessionId: string, resolutionKey: string) {
+  return `client-advance:${auctionSessionId}:${resolutionKey}`
+}
+
+function isResolvedAuctionResult(value: unknown): value is 'sold' | 'unsold' {
+  return value === 'sold' || value === 'unsold'
+}
+
+function isSuccessfulRpcResult(value: unknown) {
+  return !(value && typeof value === 'object' && 'success' in value && value.success === false)
+}
 
 function playTone(enabled: boolean, frequency: number, duration: number, type: OscillatorType) {
   if (!enabled || typeof window === 'undefined' || !('AudioContext' in window)) return
@@ -66,6 +84,10 @@ export default function AuctionPage() {
   const [isTablet, setIsTablet] = useState(false)
   const [tabletMenuOpen, setTabletMenuOpen] = useState(false)
   const [showStageScrollCue, setShowStageScrollCue] = useState(false)
+  const [sessionProgressIds, setSessionProgressIds] = useState<{ completedPlayers: string[]; playerQueue: string[] }>({
+    completedPlayers: [],
+    playerQueue: []
+  })
   const lastBidIdRef = useRef<string | null>(null)
   const lastTickRef = useRef<number | null>(null)
   const previousPriceRef = useRef<number | null>(null)
@@ -170,27 +192,25 @@ export default function AuctionPage() {
     room,
     auction,
     bidHistory,
-    playerQueue,
     participants,
     squads,
     refetch,
     loading: auctionLoading,
     error: auctionError,
     connectionState,
-    clockOffset,
     isStale
   } = useAuction(roomId)
-  const screenLoading = authLoading || (!auctionError && (playersLoading || (auctionLoading && !auction)))
+  const screenLoading = authLoading || playersLoading || (auctionLoading && !auction)
   const screenError = playersError || auctionError
   const hasCriticalState = Boolean(screenError)
+  const showLiveIssueBanner = Boolean(screenError)
   const me = useMemo(() => participants.find((participant) => participant.user_id === user), [participants, user])
   const roomAuctionMode = room?.auction_mode
-  const version = room?.settings.roster_version
   const roomMatchId = room?.match_id
+  const seasonPool = room?.settings?.roster_version === '2027-v1' ? SEASON_2027_POOL : SEASON_PLAYER_POOL
 
   useEffect(() => {
     if (!roomAuctionMode) return
-    const finishTiming = startTiming('catalogue')
 
     let active = true
     setPlayersLoading(true)
@@ -209,14 +229,16 @@ export default function AuctionPage() {
           if (!matchRow) throw new Error('Match data is unavailable for this room')
 
           const typedMatch = matchRow as { team_a_code: string; team_b_code: string }
-          const map = await fetchPlayerCatalog(version, [typedMatch.team_a_code, typedMatch.team_b_code])
+          const map = await fetchPlayersByTeamCodes([typedMatch.team_a_code, typedMatch.team_b_code], AUCTION_PLAYER_COLUMNS, { pool: seasonPool })
 
           if (!active) return
           setPlayersById(map)
           return
         }
 
-        const map = await fetchPlayerCatalog(version)
+        const map = await fetchPlayerCatalog(AUCTION_PLAYER_COLUMNS, {
+          pool: roomAuctionMode === LEGENDS_AUCTION_MODE ? LEGENDS_PLAYER_POOL : seasonPool
+        })
         if (!active) return
         setPlayersById(map)
       } catch (fetchError) {
@@ -224,17 +246,14 @@ export default function AuctionPage() {
           setPlayersError(fetchError instanceof Error ? fetchError.message : 'Failed to load players')
         }
       } finally {
-        if (active) {
-          finishTiming()
-          setPlayersLoading(false)
-        }
+        if (active) setPlayersLoading(false)
       }
     })()
 
     return () => {
       active = false
     }
-  }, [roomAuctionMode, roomMatchId, version])
+  }, [roomAuctionMode, roomMatchId, seasonPool])
 
   useEffect(() => {
     const stage = stageRef.current
@@ -358,8 +377,47 @@ export default function AuctionPage() {
     }
   }, [auction])
 
-  useAuctionTransitions(auction, participants, user, room?.admin_id, clockOffset, isStale, refetch)
-  const { remaining, isDanger } = useTimer(auction?.status === 'live' ? auction.ends_at : null, undefined, clockOffset)
+  const finalizeExpiredPlayer = useCallback(async () => {
+    if (!(auction?.status === 'live' && me && auction.auction_session_id && auction.current_player_id && auction.ends_at)) {
+      return
+    }
+
+    const finalizeKey = buildFinalizeIdempotencyKey(auction.auction_session_id, auction.current_player_id, auction.ends_at)
+    const { data, error } = await supabaseClient.rpc('finalize_player', {
+      p_auction_session_id: auction.auction_session_id,
+      p_idempotency_key: finalizeKey
+    })
+
+    if (error || !isSuccessfulRpcResult(data)) {
+      await refetch()
+      return
+    }
+
+    await refetch()
+  }, [auction?.auction_session_id, auction?.current_player_id, auction?.ends_at, auction?.status, me, refetch])
+
+  const handleExpiredAuctionTick = useCallback(async () => {
+    if (realtimeFeatureFlags.cronFinalizeAdvance) {
+      window.setTimeout(() => {
+        void finalizeExpiredPlayer()
+      }, CRON_BACKUP_FINALIZE_DELAY_MS)
+      return
+    }
+
+    await finalizeExpiredPlayer()
+  }, [finalizeExpiredPlayer])
+
+  const desktopTimerEndsAt = isMobile ? null : auction?.ends_at ?? null
+  const { remaining: desktopRemaining, isDanger } = useTimer(desktopTimerEndsAt, async () => {
+    if (realtimeFeatureFlags.cronFinalizeAdvance) {
+      window.setTimeout(() => {
+        void finalizeExpiredPlayer()
+      }, CRON_BACKUP_FINALIZE_DELAY_MS)
+      return
+    }
+
+    await finalizeExpiredPlayer()
+  })
 
   const currentPlayer = auction?.current_player_id ? playersById[auction.current_player_id] : null
   const completedCount = auction?.completed_count ?? 0
@@ -368,12 +426,12 @@ export default function AuctionPage() {
     if (!auction?.paused_remaining_ms) return 0
     return Math.max(0, Math.ceil(auction.paused_remaining_ms / 1000))
   }, [auction?.paused_remaining_ms])
-  const displayedRemaining = auction?.status === 'paused' ? pausedRemaining : remaining
-  const isExpired = auction?.status === 'live' && Boolean(auction.ends_at) && remaining <= 0
+  const displayedRemaining = auction?.status === 'paused' ? pausedRemaining : desktopRemaining
+  const isExpired = !isMobile && auction?.status === 'live' && Boolean(desktopTimerEndsAt) && desktopRemaining <= 0
   const currentPlayerThemeStyle = useMemo(() => getTeamThemeStyle(currentPlayer?.team_code), [currentPlayer?.team_code])
   const resolutionKey = useMemo(() => {
     if (!auction || !auction.current_player_id || !['sold', 'unsold'].includes(auction.status)) return null
-    return `${auction.auction_session_id}:${auction.round_number}:${auction.current_player_id}:${auction.status}`
+    return `${auction.auction_session_id}:${auction.current_player_id}:${auction.status}`
   }, [auction])
   const resolutionType = useMemo<'sold' | 'unsold' | null>(() => {
     if (!resolutionKey) return null
@@ -384,30 +442,39 @@ export default function AuctionPage() {
     const activeCount = auction.active_bidders?.length || 0
     return Math.max(0, activeCount - (auction.highest_bidder_id ? 1 : 0))
   }, [auction])
-  const effectiveSkippedBidderIds = useMemo(() => {
-    if (!auction) return [] as string[]
-
-    const skippedIds = new Set(auction.skipped_bidders ?? [])
-    if (room?.auction_mode !== 'match_auction') return Array.from(skippedIds)
-
-    const squadLimit = room.settings?.squad_size ?? 7
-    const minimumBid = auction.highest_bidder_id ? auction.current_price + 5000000 : auction.current_price
-    for (const participantId of auction.active_bidders ?? []) {
-      if (participantId === auction.highest_bidder_id) continue
-      const participant = participants.find((entry) => entry.id === participantId)
-      if (participant && (participant.squad_count >= squadLimit || participant.budget_remaining < minimumBid)) {
-        skippedIds.add(participantId)
-      }
-    }
-
-    return Array.from(skippedIds)
-  }, [auction, participants, room?.auction_mode, room?.settings?.squad_size])
+  const skippedBidderIds = auction?.skipped_bidders ?? []
 
   const displayRoundLabel = useMemo(() => {
     if (auction?.round_number === 2) return 'Accelerated Round'
     if (!room?.settings || !currentPlayer) return auction?.round_label ?? 'Round 1'
     return room.settings.player_order === 'random' ? 'Round 1 – Random' : `Round 1 – ${formatRolePlural(currentPlayer.role)}`
   }, [auction?.round_label, auction?.round_number, currentPlayer, room?.settings])
+
+  useEffect(() => {
+    if (!auction?.auction_session_id) {
+      setSessionProgressIds({ completedPlayers: [], playerQueue: [] })
+      return
+    }
+
+    let cancelled = false
+
+    void supabaseClient
+      .from('auction_sessions')
+      .select('completed_players, player_queue')
+      .eq('id', auction.auction_session_id)
+      .maybeSingle()
+      .then(({ data, error }) => {
+        if (cancelled || error) return
+        setSessionProgressIds({
+          completedPlayers: (data?.completed_players as string[] | null) ?? [],
+          playerQueue: (data?.player_queue as string[] | null) ?? []
+        })
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [auction?.auction_session_id, completedCount, totalPlayers])
 
   const progressCount = useMemo(() => {
     if (!auction || !room?.settings) return '0/0'
@@ -419,8 +486,8 @@ export default function AuctionPage() {
       return `${completedCount}/${totalPlayers}`
     }
 
-    const queueIds = playerQueue
-    const completedIds = queueIds.slice(0, completedCount)
+    const queueIds = sessionProgressIds.playerQueue
+    const completedIds = sessionProgressIds.completedPlayers
 
     if (queueIds.length === 0) {
       return `${completedCount}/${totalPlayers}`
@@ -435,7 +502,7 @@ export default function AuctionPage() {
     }, 0)
 
     return `${roleCompleted}/${roleTotal || 0}`
-  }, [auction, room?.settings, currentPlayer, completedCount, totalPlayers, playerQueue, playersById])
+  }, [auction, room?.settings, currentPlayer, completedCount, totalPlayers, sessionProgressIds, playersById])
 
   const tabletProgressLabel = useMemo(() => progressCount, [progressCount])
   const tabletBudgetLabel = useMemo(() => (me ? formatPrice(me.budget_remaining) : '—'), [me])
@@ -444,6 +511,12 @@ export default function AuctionPage() {
     () => participants.find((participant) => participant.id === auction?.highest_bidder_id),
     [auction?.highest_bidder_id, participants]
   )
+  const allMatchAuctionSquadsFull = useMemo(() => {
+    if (room?.auction_mode !== MATCH_AUCTION_MODE) return false
+    if (!participants.length) return false
+
+    return participants.every((participant) => participant.squad_count >= (room?.settings.minimum_squad_size || room?.settings.squad_size || 0))
+  }, [participants, room?.auction_mode, room?.settings.minimum_squad_size, room?.settings.squad_size])
 
   useEffect(() => {
     if (!bidHistory.length) return
@@ -456,10 +529,10 @@ export default function AuctionPage() {
 
   useEffect(() => {
     if (auction?.status === 'paused') return
-    if (!isDanger || remaining <= 0 || remaining === lastTickRef.current) return
-    lastTickRef.current = remaining
+    if (!isDanger || desktopRemaining <= 0 || desktopRemaining === lastTickRef.current) return
+    lastTickRef.current = desktopRemaining
     playTone(soundEnabled, 520, 0.05, 'triangle')
-  }, [auction?.status, isDanger, remaining, soundEnabled])
+  }, [auction?.status, desktopRemaining, isDanger, soundEnabled])
 
   useEffect(() => {
     const playerKey = auction?.current_player_id ? `${auction.auction_session_id}:${auction.current_player_id}` : null
@@ -537,11 +610,86 @@ export default function AuctionPage() {
         }, 2000)
       : null
 
+    const advanceDelayMs = alreadySeen
+      ? 0
+      : realtimeFeatureFlags.cronFinalizeAdvance
+        ? CRON_BACKUP_ADVANCE_DELAY_MS
+        : 2000
+
+    const advanceTimer = setTimeout(async () => {
+      if (cancelled) return
+      await supabaseClient.rpc('advance_to_next_player', {
+        p_auction_session_id: auction.auction_session_id,
+        p_admin_user_id: room?.admin_id || user,
+        p_idempotency_key: buildAdvanceIdempotencyKey(auction.auction_session_id, resolutionKey)
+      })
+      await refetch()
+    }, advanceDelayMs)
+
     return () => {
       cancelled = true
+      if (advanceTimer) clearTimeout(advanceTimer)
       if (hideTimer) clearTimeout(hideTimer)
     }
-  }, [auction?.auction_session_id, resolutionKey, resolutionType, room?.admin_id, user])
+  }, [auction?.auction_session_id, refetch, resolutionKey, resolutionType, room?.admin_id, user])
+
+  useEffect(() => {
+    if (!auction?.auction_session_id || !user) return
+
+    const expiredAuctionKey =
+      !isMobile && auction.status === 'live' && auction.current_player_id && desktopTimerEndsAt && desktopRemaining <= 0
+        ? `${auction.auction_session_id}:${auction.current_player_id}:${auction.ends_at}`
+        : null
+
+    if (!expiredAuctionKey && !resolutionKey) return
+
+    let cancelled = false
+
+    const recoverTransition = async () => {
+      if (cancelled) return
+
+      if (expiredAuctionKey) {
+        await finalizeExpiredPlayer()
+        return
+      }
+
+      if (!resolutionKey) return
+
+      await supabaseClient.rpc('advance_to_next_player', {
+        p_auction_session_id: auction.auction_session_id,
+        p_admin_user_id: room?.admin_id || user,
+        p_idempotency_key: buildAdvanceIdempotencyKey(auction.auction_session_id, resolutionKey)
+      })
+      await refetch()
+    }
+
+    const timeout = window.setTimeout(() => {
+      void recoverTransition()
+    }, expiredAuctionKey ? 1200 : 2200)
+
+    const interval = window.setInterval(() => {
+      void recoverTransition()
+    }, 2500)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timeout)
+      window.clearInterval(interval)
+    }
+  }, [
+    auction?.auction_session_id,
+    auction?.current_player_id,
+    auction?.ends_at,
+    auction?.status,
+    desktopRemaining,
+    desktopTimerEndsAt,
+    finalizeExpiredPlayer,
+    isMobile,
+    refetch,
+    resolutionKey,
+    room?.admin_id,
+    user
+  ])
 
   const isAdmin = Boolean(room?.admin_id && user === room.admin_id)
 
@@ -572,11 +720,11 @@ export default function AuctionPage() {
           me={me}
           soundEnabled={soundEnabled}
           onToggleSound={toggleSound}
-          remaining={remaining}
+          onExpire={handleExpiredAuctionTick}
           screenLoading={screenLoading}
           screenError={screenError}
           connectionState={connectionState}
-          isStale={isStale || (auction?.status === 'live' && !currentPlayer)}
+          isStale={isStale}
           onRefetch={refetch}
           skipTargetCount={skipTargetCount}
         />
@@ -699,17 +847,17 @@ export default function AuctionPage() {
                 </>
               ) : (
                 <>
-                  {(screenError || connectionState !== 'live' || isStale) && (
+                  {showLiveIssueBanner && (
                     <div className={`card live-banner auction-live-banner auction-live-banner-primary ${hasCriticalState ? 'is-error' : connectionState === 'offline' ? 'is-danger' : 'is-warning'}`}>
                       <div>
-                        <span className="status-label">{hasCriticalState ? 'Live board issue' : connectionState === 'offline' ? 'Connection lost' : 'Sync status'}</span>
+                        <span className="status-label">{hasCriticalState ? 'Live Update Issue' : connectionState === 'offline' ? 'Connection lost' : 'Updating Board'}</span>
                         <p className="live-banner-copy">
                           {screenError ||
                             (connectionState === 'offline'
-                              ? 'Realtime connection is down. Use refresh once the channel reconnects.'
+                              ? 'The live board lost connection. Reconnect and refresh to catch up.'
                               : connectionState === 'degraded'
-                                ? 'Realtime delivery is delayed. Waiting for the next confirmed backend update.'
-                                : 'The board is catching up to the most recent backend state.')}
+                                ? 'Updates are taking a little longer than usual. Fresh activity will appear shortly.'
+                                : 'Refreshing the latest auction activity.')}
                         </p>
                       </div>
                       <button className="btn btn-ghost btn-sm" type="button" onClick={() => void refetch()}>
@@ -721,17 +869,17 @@ export default function AuctionPage() {
                   <div className="auction-tablet-player">
                     <PlayerCard player={currentPlayer} />
                   </div>
-                  {(screenError || connectionState !== 'live' || isStale) && (
+                  {showLiveIssueBanner && (
                     <div className={`card live-banner auction-live-banner auction-live-banner-tablet ${hasCriticalState ? 'is-error' : connectionState === 'offline' ? 'is-danger' : 'is-warning'}`}>
                       <div>
-                        <span className="status-label">{hasCriticalState ? 'Live board issue' : connectionState === 'offline' ? 'Connection lost' : 'Sync status'}</span>
+                        <span className="status-label">{hasCriticalState ? 'Live Update Issue' : connectionState === 'offline' ? 'Connection lost' : 'Updating Board'}</span>
                         <p className="live-banner-copy">
                           {screenError ||
                             (connectionState === 'offline'
-                              ? 'Realtime connection is down. Use refresh once the channel reconnects.'
+                              ? 'The live board lost connection. Reconnect and refresh to catch up.'
                               : connectionState === 'degraded'
-                                ? 'Realtime delivery is delayed. Waiting for the next confirmed backend update.'
-                                : 'The board is catching up to the most recent backend state.')}
+                                ? 'Updates are taking a little longer than usual. Fresh activity will appear shortly.'
+                                : 'Refreshing the latest auction activity.')}
                         </p>
                       </div>
                       <button className="btn btn-ghost btn-sm" type="button" onClick={() => void refetch()}>
@@ -749,7 +897,7 @@ export default function AuctionPage() {
                         themeTeam={currentPlayer?.team_code}
                         currentPrice={auction.current_price}
                         highestBidderLabel={highestBidder?.team_name || 'No bids yet'}
-                        highestBidderMeta={highestBidder ? highestBidder.profiles?.username || 'Franchise Owner' : 'Waiting for the first confirmed bid'}
+                        highestBidderMeta={highestBidder ? highestBidder.profiles?.username || 'Franchise Owner' : 'Waiting for the first bid'}
                       />
                     </div>
                   )}
@@ -769,9 +917,9 @@ export default function AuctionPage() {
                   {!auction && !screenError && (
                     <div className="card player-card-empty">
                       <div className="player-card-empty-copy">
-                        <span className="status-label">Awaiting live session</span>
-                        <strong className="player-card-empty-title">Auction session is not ready</strong>
-                        <p className="text-muted">This screen activates once the room and auction session are available from the backend.</p>
+                        <span className="status-label">Getting Ready</span>
+                        <strong className="player-card-empty-title">Auction board is almost ready</strong>
+                        <p className="text-muted">The live auction screen will appear here as soon as the room is ready.</p>
                       </div>
                     </div>
                   )}
@@ -798,7 +946,7 @@ export default function AuctionPage() {
                         themeTeam={currentPlayer?.team_code}
                         currentPrice={isTablet ? auction.current_price : undefined}
                         highestBidderLabel={isTablet ? highestBidder?.team_name || 'No bids yet' : undefined}
-                        highestBidderMeta={isTablet ? (highestBidder ? highestBidder.profiles?.username || 'Franchise Owner' : 'Waiting for the first confirmed bid') : undefined}
+                        highestBidderMeta={isTablet ? (highestBidder ? highestBidder.profiles?.username || 'Franchise Owner' : 'Waiting for the first bid') : undefined}
                       />
                     </div>
                   )}
@@ -810,7 +958,7 @@ export default function AuctionPage() {
                   {auction && me && auction.highest_bidder_id === me.id && (
                     <div className="card live-callout is-success auction-tablet-callout">
                       <span className="status-label">Live advantage</span>
-                      <p>You currently hold the highest confirmed bid.</p>
+                      <p>You currently lead the bidding.</p>
                     </div>
                   )}
                 </>
@@ -836,11 +984,9 @@ export default function AuctionPage() {
             <div className="auction-actions-float" style={actionBarStyle}>
               <div className="auction-actions-float-inner">
                 <BidActions
-                  key={auction.current_player_id}
-                  auction={auction}
-                  stale={isStale || !currentPlayer}
-                  onRefetch={refetch}
+                  auctionSessionId={auction.auction_session_id}
                   auctionMode={room?.auction_mode}
+                  participantId={me.id}
                   currentPrice={auction.current_price}
                   hasHighestBid={Boolean(auction.highest_bidder_id)}
                   budgetRemaining={me.budget_remaining}
@@ -848,9 +994,9 @@ export default function AuctionPage() {
                   squadLimit={room?.settings.squad_size || 20}
                   isPaused={auction.status === 'paused'}
                   isExpired={isExpired}
-                  skipped={effectiveSkippedBidderIds.includes(me.id)}
+                  skipped={skippedBidderIds.includes(me.id)}
                   isHighestBidder={auction.highest_bidder_id === me.id}
-                  skipCount={effectiveSkippedBidderIds.length}
+                  skipCount={skippedBidderIds.length}
                   activeCount={skipTargetCount}
                 />
               </div>

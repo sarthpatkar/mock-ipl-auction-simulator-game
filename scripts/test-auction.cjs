@@ -39,7 +39,7 @@ async function test() {
     ${block('0029','create or replace function public.clear_match_finish_confirmations')}
     ${block('0022','create or replace function public.finalize_player')}
     ${sql('0031').split('create or replace function public.finalize_accelerated_selection')[0]}
-    ${sql('0033')}
+    ${fs.readFileSync('scripts/fixtures/legacy-sync/auction_sync.sql','utf8')}
     grant usage on schema auth to authenticated;
     grant select on all tables in schema public to authenticated;
     insert into rooms values ('${id(10)}','${id(1)}','full_auction','auction','{"timer_seconds":15,"squad_size":3,"player_order":"category"}');

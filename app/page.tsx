@@ -4,9 +4,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { ensureUserProfile } from '@/lib/auth-profiles'
 import { getBrowserSessionUser, supabaseClient } from '@/lib/supabase'
-import { createRoomWithAdmin, DEFAULT_ROOM_SETTINGS, MATCH_AUCTION_DEFAULT_SETTINGS, fetchUserRooms } from '@/lib/room-client'
+import {
+  createRoomWithAdmin,
+  DEFAULT_ROOM_SETTINGS,
+  LEGENDS_AUCTION_DEFAULT_SETTINGS,
+  MATCH_AUCTION_DEFAULT_SETTINGS,
+  fetchUserRooms
+} from '@/lib/room-client'
 import { fetchAvailableMatches, fetchMatchesByIds } from '@/lib/match-client'
-import { MATCH_AUCTION_MODE, MATCH_ROOM_BUDGET_OPTIONS, MATCH_ROOM_SQUAD_OPTIONS } from '@/lib/match-auction'
+import { LEGENDS_AUCTION_MODE, MATCH_AUCTION_MODE, MATCH_ROOM_BUDGET_OPTIONS, MATCH_ROOM_SQUAD_OPTIONS } from '@/lib/match-auction'
 import { Landing } from '@/components/home/Landing'
 import { takeAction, validRoomCode } from '@/lib/room-invite'
 import { ActionCard } from '@/components/home/ActionCard'
@@ -227,6 +233,7 @@ export default function HomePage() {
     setCreating(true)
     try {
       const isMatchAuction = auctionMode === MATCH_AUCTION_MODE
+      const isLegendsAuction = auctionMode === LEGENDS_AUCTION_MODE
       if (isMatchAuction && !selectedMatchId) {
         throw new Error('Select an upcoming match for Match Auction')
       }
@@ -237,7 +244,9 @@ export default function HomePage() {
             budget: matchBudget,
             squad_size: matchSquadSize
           }
-        : DEFAULT_ROOM_SETTINGS
+        : isLegendsAuction
+          ? LEGENDS_AUCTION_DEFAULT_SETTINGS
+          : DEFAULT_ROOM_SETTINGS
 
       const result = await createRoomWithAdmin(roomName, teamName, {
         auctionMode,
@@ -427,7 +436,7 @@ export default function HomePage() {
       </div>
 
       {createOpen && (
-        <div className="modal-overlay" onClick={(event) => event.currentTarget === event.target && !creating && setCreateOpen(false)}>
+        <div className="modal-overlay modal-overlay-top" onClick={(event) => event.currentTarget === event.target && !creating && setCreateOpen(false)}>
           <div className="modal modal-room">
             <div className="modal-header">
               <h2 className="modal-title">Create Room</h2>
@@ -443,7 +452,7 @@ export default function HomePage() {
                 <input
                   className="input-field"
                   type="text"
-                  placeholder="e.g. Mumbai Friends Auction 2027"
+                  placeholder="e.g. Mumbai Friends Auction"
                   value={roomName}
                   onChange={(event) => setRoomName(event.target.value)}
                 />
@@ -482,7 +491,7 @@ export default function HomePage() {
       )}
 
       {joinOpen && (
-        <div className="modal-overlay" onClick={(event) => event.currentTarget === event.target && !joining && setJoinOpen(false)}>
+        <div className="modal-overlay modal-overlay-top" onClick={(event) => event.currentTarget === event.target && !joining && setJoinOpen(false)}>
           <div className="modal modal-room">
             <div className="modal-header">
               <h2 className="modal-title">Join Room</h2>

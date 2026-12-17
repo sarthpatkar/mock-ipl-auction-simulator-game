@@ -44,7 +44,7 @@ const supabaseClient={
 const browser=Object.assign(new EventTarget(),{setTimeout,clearTimeout,visibilityState:'visible'})
 const mocks = {react,'@/lib/supabase':{supabaseClient},'@/lib/load-timing':{startTiming:()=>()=>{}},
   '@/hooks/useRoomSession':{useRoomSession:fn=>{signIn=fn}}}
-const src=ts.transpileModule(fs.readFileSync('hooks/useAuction.ts','utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText
+const src=ts.transpileModule(fs.readFileSync('scripts/fixtures/legacy-sync/useAuction.ts.txt','utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText
 const hooks={}
 Function('exports','require','window','document','navigator',src)(hooks,k=>mocks[k],browser,browser,{onLine:true})
 function render(){

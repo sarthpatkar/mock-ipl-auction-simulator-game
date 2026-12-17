@@ -15,6 +15,7 @@ assert.equal(ratings.size,249)
 assert.equal(imported.length,249)
 for (const p of roster) {
   const row = imported.find(x=>x.id===p.id)
+  assert.equal(row.player_pool,'season_2027')
   const {result,basis} = ratings.get(p.name)
   for (const [key,value] of Object.entries(result)) assert.equal(row[key],value,p.name+' '+key)
   assert.equal(p.performance_score,row.performance_score)

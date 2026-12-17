@@ -1,13 +1,12 @@
-import { supabaseClient } from '@/lib/supabase'
-import { Player, RoomSettings } from '@/types'
 import { catalogueHash } from '@/lib/catalog-version'
+import { supabaseClient } from '@/lib/supabase'
+import { Player } from '@/types'
+import { LEGENDS_PLAYER_POOL, SEASON_2027_POOL, SEASON_PLAYER_POOL } from '@/lib/match-auction'
 
 export const AUCTION_PLAYER_COLUMNS = [
   'id',
   'name',
   'age',
-  'matches',
-  'performance_score',
   'nationality',
   'team_code',
   'role',
@@ -17,6 +16,8 @@ export const AUCTION_PLAYER_COLUMNS = [
   'image_url',
   'base_price',
   'base_price_label',
+  'matches',
+  'performance_score'
 ].join(', ')
 
 export const SUMMARY_PLAYER_COLUMNS = [
@@ -46,7 +47,13 @@ export const RESULTS_PLAYER_COLUMNS = [
   'economy'
 ].join(', ')
 
-const playerCatalogCache = new Map<string, Promise<Record<string, Player>>>()
+const playerCatalogCache = new Map<string, Promise<Record<string, Player>> | Record<string, Player>>()
+
+type PlayerPool = typeof SEASON_2027_POOL | typeof SEASON_PLAYER_POOL | typeof LEGENDS_PLAYER_POOL
+
+type PlayerCatalogOptions = {
+  pool?: PlayerPool
+}
 
 function toPlayerMap(players: Player[]) {
   return players.reduce<Record<string, Player>>((acc, player) => {
@@ -66,44 +73,50 @@ async function loadPublishedPlayers() {
   return JSON.parse(new TextDecoder().decode(bytes)) as Player[]
 }
 
-async function readPlayers(version: RoomSettings['roster_version']) {
-  if (version === '2027-v1') {
-    try {
-      return toPlayerMap(await loadPublishedPlayers())
-    } catch {
-      // A failed asset request must never mix players from different seasons.
-    }
+export async function fetchPlayerCatalog(columns: string, options: PlayerCatalogOptions = {}) {
+  const pool = options.pool ?? SEASON_PLAYER_POOL
+  const cacheKey = `${columns}::${pool}`
+  const cached = playerCatalogCache.get(cacheKey)
+  if (cached) {
+    return await cached
   }
-  const query = () => supabaseClient.from('players').select(AUCTION_PLAYER_COLUMNS)
-  const result = await query().eq('roster_version', version ?? '2026')
-  // An unversioned room may still be running against the pre-0032 schema.
-  const { data, error } = !version && result.error?.code === '42703' ? await query() : result
-  if (error) throw error
-  const players = (data as unknown as Player[]) ?? []
-  if (version === '2027-v1' && players.length !== 249) throw new Error('Incomplete 2027 roster')
-  return toPlayerMap(players)
-}
 
-export async function fetchPlayerCatalog(version: RoomSettings['roster_version'], teams?: string[]) {
-  const key = version ?? '2026'
-  let pending = playerCatalogCache.get(key)
-  if (!pending) {
-    pending = readPlayers(version).catch(error => {
-      playerCatalogCache.delete(key)
+  const pending = (async () => {
+    try {
+      if (pool === SEASON_2027_POOL && columns === AUCTION_PLAYER_COLUMNS) {
+        try {
+          return toPlayerMap(await loadPublishedPlayers())
+        } catch {
+          // Fall back to the same pool if the CDN is unavailable or stale.
+        }
+      }
+      const { data, error } = await supabaseClient.from('players').select(columns).eq('player_pool', pool)
+      if (error) throw error
+
+      const map = toPlayerMap(((data as unknown) as Player[] | null) ?? [])
+      if (pool === SEASON_2027_POOL && Object.keys(map).length !== 249) {
+        throw new Error('Incomplete 2027 roster')
+      }
+      playerCatalogCache.set(cacheKey, map)
+      return map
+    } catch (error) {
+      playerCatalogCache.delete(cacheKey)
       throw error
-    })
-    playerCatalogCache.set(key, pending)
-  }
-  const map = await pending
-  return teams ? toPlayerMap(Object.values(map).filter(p => p.team_code && teams.includes(p.team_code))) : map
+    }
+  })()
+
+  playerCatalogCache.set(cacheKey, pending)
+  return await pending
 }
 
 export async function fetchPlayersByIds(ids: string[], columns: string) {
   if (ids.length === 0) return {} as Record<string, Player>
 
-  const published = playerCatalogCache.get('2027-v1')
-  if (columns === SUMMARY_PLAYER_COLUMNS && published) {
-    const map = await published
+  for (const [key, cached] of playerCatalogCache) {
+    if (!key.startsWith(columns + '::') &&
+        !(columns === SUMMARY_PLAYER_COLUMNS && key.startsWith(AUCTION_PLAYER_COLUMNS + '::'))) continue
+    const map = await Promise.resolve(cached).catch(() => null)
+    if (!map) continue
     const subset: Record<string, Player> = {}
     ids.forEach((id) => {
       if (map[id]) subset[id] = map[id]
@@ -114,6 +127,20 @@ export async function fetchPlayersByIds(ids: string[], columns: string) {
   }
 
   const { data, error } = await supabaseClient.from('players').select(columns).in('id', ids)
+  if (error) throw error
+
+  return toPlayerMap(((data as unknown) as Player[] | null) ?? [])
+}
+
+export async function fetchPlayersByTeamCodes(teamCodes: string[], columns: string, options: PlayerCatalogOptions = {}) {
+  if (teamCodes.length === 0) return {} as Record<string, Player>
+  const pool = options.pool ?? SEASON_PLAYER_POOL
+
+  if (pool === SEASON_2027_POOL && columns === AUCTION_PLAYER_COLUMNS) {
+    const map = await fetchPlayerCatalog(columns, options)
+    return toPlayerMap(Object.values(map).filter(p => p.team_code && teamCodes.includes(p.team_code)))
+  }
+  const { data, error } = await supabaseClient.from('players').select(columns).eq('player_pool', pool).in('team_code', teamCodes)
   if (error) throw error
 
   return toPlayerMap(((data as unknown) as Player[] | null) ?? [])

@@ -271,7 +271,9 @@ export default function AcceleratedRoundPage() {
                     <div className="font-semibold">{participant.team_name}</div>
                     <div className="text-xs text-muted">{participant.profiles?.username || 'Franchise Owner'}</div>
                   </div>
-                  <span className={`badge ${participant.accelerated_round_submitted_at ? 'badge-green' : 'badge-gray'}`}>
+                  <span
+                    className={`badge ${participant.accelerated_round_submitted_at ? 'badge-green' : 'badge-gray'}`}
+                  >
                     {participant.accelerated_round_submitted_at ? 'Submitted' : 'Pending'}
                   </span>
                 </div>

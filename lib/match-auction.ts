@@ -2,6 +2,14 @@ import { MatchAuctionResultStatus, MatchPlayerStat, Player, Room, RoomParticipan
 
 export const FULL_AUCTION_MODE = 'full_auction'
 export const MATCH_AUCTION_MODE = 'match_auction'
+export const LEGENDS_AUCTION_MODE = 'legends_auction'
+
+export const SEASON_PLAYER_POOL = 'season'
+export const SEASON_2027_POOL = 'season_2027'
+export function matchPlayerPool(season?: string | null) {
+  return season?.includes('2027') ? SEASON_2027_POOL : SEASON_PLAYER_POOL
+}
+export const LEGENDS_PLAYER_POOL = 'legends'
 
 export const MATCH_ROOM_BUDGET_OPTIONS = [500_000_000, 1_000_000_000] as const
 export const MATCH_ROOM_SQUAD_OPTIONS = [7, 8, 9, 10, 11] as const
@@ -10,6 +18,9 @@ export const MATCH_ROOM_PARTICIPANT_LIMIT = 2
 export const MATCH_ROOM_TIMER_SECONDS = 10
 export const MATCH_ROOM_PLAYER_ORDER = 'random'
 export const MATCH_DROPDOWN_CACHE_TTL_MS = 5 * 60 * 1000
+export const LEGENDS_ROOM_SQUAD_SIZE = 11
+export const LEGENDS_ROOM_PARTICIPANT_LIMIT = 10
+export const LEGENDS_ROOM_MINIMUM_PARTICIPANTS = 2
 
 export const MATCH_QUICK_BID_INCREMENTS = [
   { label: '+50 L', amount: 5_000_000 },
@@ -21,9 +32,17 @@ export function isMatchAuctionRoom(room?: Pick<Room, 'auction_mode'> | null) {
   return room?.auction_mode === MATCH_AUCTION_MODE
 }
 
+export function isLegendsAuctionRoom(room?: Pick<Room, 'auction_mode'> | null) {
+  return room?.auction_mode === LEGENDS_AUCTION_MODE
+}
+
 export function getRoomParticipantLimit(room?: Pick<Room, 'settings' | 'auction_mode'> | null) {
   if (isMatchAuctionRoom(room)) {
     return room?.settings.max_participants ?? MATCH_ROOM_PARTICIPANT_LIMIT
+  }
+
+  if (isLegendsAuctionRoom(room)) {
+    return room?.settings.max_participants ?? LEGENDS_ROOM_PARTICIPANT_LIMIT
   }
 
   return room?.settings.max_participants ?? 10
@@ -32,6 +51,10 @@ export function getRoomParticipantLimit(room?: Pick<Room, 'settings' | 'auction_
 export function getRoomMinimumParticipants(room?: Pick<Room, 'settings' | 'auction_mode'> | null) {
   if (isMatchAuctionRoom(room)) {
     return room?.settings.min_participants ?? MATCH_ROOM_PARTICIPANT_LIMIT
+  }
+
+  if (isLegendsAuctionRoom(room)) {
+    return room?.settings.min_participants ?? LEGENDS_ROOM_MINIMUM_PARTICIPANTS
   }
 
   return room?.settings.min_participants ?? 2
@@ -140,11 +163,16 @@ export function calculateFantasyStylePoints(stat: Partial<MatchPlayerStat>) {
 }
 
 export function getMatchResultStatusLabel(status?: MatchAuctionResultStatus | null) {
-  if (status === 'waiting_for_match' || status === 'provisional') return 'Waiting for Match Result'
-  if (status === 'match_live') return 'Match Live'
-  if (status === 'final_ready') return 'Final Result Ready'
+  if (status === 'waiting_for_match' || status === 'provisional') return 'Match Result Pending'
+  if (status === 'match_live') return 'Match In Progress'
+  if (status === 'final_ready') return 'Final Scores Ready'
   if (status === 'match_abandoned') return 'Match Abandoned'
   return 'Auction Completed'
+}
+
+export function formatMatchScore(value?: number | null) {
+  if (value == null || Number.isNaN(value)) return '0.00'
+  return Number(value).toFixed(2)
 }
 
 export function getProjectedSquadScore(squad: SquadPlayer[], playersById: Record<string, Player>) {
@@ -166,4 +194,3 @@ export function canConfirmFinishEarly(participant: RoomParticipant | undefined, 
   if (!participant || !isMatchAuctionRoom(room)) return false
   return participant.squad_count >= getRoomMinimumSquadSize(room)
 }
-

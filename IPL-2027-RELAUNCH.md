@@ -19,7 +19,7 @@ In a mocked Supabase test against the previous Git revision, the channel subscri
 | useRoom | 4 → 2 | 4 → 0 | 2 → 2 |
 | useAuction | 10 → 5 | 10 → 0 | 5 → 5 |
 
-In a browser Performance trace, inspect ipl:room and ipl:auction for successful state loads, ipl:catalogue for the player loading effect and ipl:bid for RPC response time including rejected bids. The latest measurement per label is available through `performance.getEntriesByType('measure').filter(m => m.name.startsWith('ipl:'))`. These local timings exclude rendering and other clients' delivery delays. Repeat with delayed subscriptions because a late subscription can trigger an additional reconciliation read.
+Use the browser network panel and the realtime diagnostics to compare cold and warm room loads on the merged client.
 
 ### Cloudflare pilot
 
@@ -47,29 +47,12 @@ Run `npm run catalog:build` from the project root. It validates squad sizes, ove
 
 The 2026 CSV has 248 unique names after collapsing four duplicate pairs. After alias matching, 48 names entered, 47 left and 33 changed teams. The new rows use deterministic season-specific IDs to keep prior results intact. Retained and traded players use legacy simulation prices where available, with ₹2 crore capped and ₹30 lakh uncapped defaults. Purchases use the reported reserve price. Age is omitted. See [the ratings methodology](RATINGS.md) for the new scoring rules, coverage and limitations.
 
-1. Back up the target and rehearse on staging. Apply `supabase/migrations/0032_roster_versions.sql` after 0031. This adds the season column required by both admin endpoints. Existing unmarked rooms resolve to 2026.
-2. Apply 0033 on isolated staging and deploy the matching Phase 4 client and catalogue before importing. Validate an existing room, including accelerated selection and results. See the compatibility warning below.
+1. Back up the target and rehearse on staging. Apply 0043_roster_versions.sql after 0042. Existing unmarked rooms keep the original season pool. Legends keeps its own pool.
+2. Deploy the merged client and catalogue before importing. Verify an existing room, including accelerated selection and results. Do not apply SQL from scripts/fixtures.
 3. Run `supabase/imports/2027.sql` in staging. Its commit activates 2027 for new full rooms. Match rooms use the fixture season, which must contain 2027 for the new pool. Do not run the original seed script to upgrade an existing project.
 4. Verify a new 249-player auction and a 49-player MI/CSK match. Check that a reload reuses the hashed asset and that a simulated fetch failure reads only the correct season. Test a real bid and both admin routes before production. Preserve the 2027 rows on rollback and change only the default for newly created rooms in pin_room_roster. Keep the season-aware client for existing rooms.
 
-Local test coverage includes importing twice into an isolated PostgreSQL fixture, preserving a legacy room, rejecting cross-season and wrong-team queues, and mocking concurrent catalogue reads and corrupt responses. Production deployment and a full Supabase permissions test are pending.
-
-The [official announcement](https://www.iplt20.com/news/article/tata-ipl-2027-player-auction-list-announced) listed 282 candidates. The [16 December results](https://www.iplt20.com/auction/2027) report 68 sales, 21 overseas buys and ₹223.25 crore spent. These counts describe different populations. Reconcile the final [sold](https://www.iplt20.com/auction/2027/sold), [unsold](https://www.iplt20.com/auction/2027/unsold) and franchise lists before publishing.
-
-| Experience | Players and rules |
-| --- | --- |
-| Full auction, launch default | Use verified post-auction squads from all ten teams, including retained and traded players. Friends start with empty squads and equal configurable purses. |
-| Match auction | Restrict to the two teams and the roster version selected for that fixture. Show only verified, enabled fixtures. Explain projected scores and mark published results clearly. |
-| December mini-auction replay, follow-up | Start from pre-auction squads, remaining purses and available slots. Include eligible unsold players. Resolve late additions, withdrawals and uncalled candidates separately. Hide real outcomes until settlement. |
-
-**Import checklist**
-
-1. Export the live player IDs and room references to a protected backup. Compare with the checked-in CSV and 2026 JSON. The CSV contains 252 rows, including 27 for LSG, and 152 blank performance scores. These are local counts. The seed script skips any populated table.
-2. Keep stable player identities. Store team, role, category, eligibility, reserve price and scoring inputs per roster version. Store actual winning bid separately in integer rupees. Preserve a 2026 snapshot for existing rooms. Pin each new room to a published version.
-3. Build a repeatable dry run reporting additions, team changes, exits, duplicates and unresolved names with source links. Match official IDs first and review aliases manually. For example, Matheesha Pathirana moves from KKR in the local CSV to MI in 2027. His ₹28 crore sale is a comparison value, not his opening price. Exclude departures from new pools without deleting historical identities.
-4. Validate every franchise against its published squad, reconcile all 68 sales and the spend total, and require zero ambiguous identities. Check scoring coverage by role. Use a documented fallback for debutants and test that missing stats do not automatically score as zero.
-5. Update queue creation, accelerated selection, match filters, SQL price lookups including migration 0031 logic, results and share cards together. Add a new migration. Rehearse twice on staging to prove imports are repeatable and old results stay unchanged.
-6. Generate a compact public file such as /catalog/2027.<hash>.json from the approved snapshot. Include only display fields and IDs. Exclude spouse, timestamps and private data. Serve compressed with immutable caching. Keep prior versions accessible. Validate the hash and fall back to a version-scoped database read if unavailable. The database always enforces eligibility and price.
+Run node scripts/test-roster-migration.cjs with @electric-sql/pglite 0.6.3 on NODE_PATH to verify season selection and repeat imports. Full Supabase permission checks remain pending.
 
 ## 3. Set a launch capacity and cost policy
 
@@ -87,19 +70,9 @@ The browser calls Supabase directly for bids and live updates. Vercel handles si
 - If message traffic dominates, combine redundant updates into one authorized room event per accepted bid, throttle reactions and reduce chat traffic first. Preserve the database transaction and recovery snapshot. If query time dominates, tune the measured slow queries. If delivery dominates, inspect caching, JavaScript size and asset requests.
 - Set alerts at 70% of measured sustainable capacity or provider limits, whichever comes first. Pause new room creation before active games suffer. Keep joins for existing players available. Increase capacity before expanding promotion if the pilot cannot maintain headroom.
 
-## Phase 4 auction reliability
+## Auction reliability after integration
 
-**Compatibility warning** — Migration `0033_auction_sync.sql` revokes direct browser execution of the four previous auction functions. Applying it to the database used by the old Vercel app would interrupt bidding there. Use a separate Supabase staging project for the beta. Before a production switch, drain active games and coordinate the database change with the client release. A rollback must restore both the previous grants and the matching client. DNS changes alone cannot roll back this migration.
-
-The first auction read discovers the session ID. A second snapshot after subscription covers events in between. Each snapshot is one permission-checked database request for the room, live state, participants, squads, last 50 bids, server time and category queue when needed. Subsequent sales update progress locally. Current rooms no longer download a full queue after every player. The Phase 1 request counts above describe the older hooks.
-
-Players can bid or pass only while synchronized. The database locks the session, checks the caller, player, round and deadline, then applies the existing auction rules. The countdown uses the server clock estimate. The host attempts settlement first, then other connected participants take turns at 450 ms intervals until a confirmed transition cancels the remaining timers. All clients being closed still pauses automatic progress until a participant reconnects.
-
-### Local verification
-
-- Run `node scripts/test-auction-sync.cjs` from the repository root for simulated Realtime gaps, old events, disconnection, reconnect and slow reads.
-- Run `node scripts/test-auction.cjs` with `@electric-sql/pglite@0.6.3` on the Node module path. This in-memory fixture executes the game functions from the migrations. It checks membership, bidding, expiry, one debit per sale, all-pass, host fallback, pause, match increments and removals. PGlite serializes requests on one connection.
-- Before promotion, run two independent authenticated clients against staging. Race bids on two devices, put the host offline at expiry, restore the host and compare the displayed winner, budgets, squad counts and ledger. Repeat during accelerated selection. The local fixture uses a simulated identity and does not reproduce the hosted Realtime service or all Supabase policies.
+The main branch uses the existing server queue, realtime rollout flags and bidding functions through migration 0042. The earlier auction synchronization prototype and its SQL are historical fixtures under scripts/fixtures/legacy-sync. Never apply that SQL to the deployed database. It revokes permissions the live client uses. The two test-auction scripts exercise the prototype only. Run multiplayer tests against staging before enabling wider realtime rollout.
 
 ## 4. Make the game easy to discover and replay
 

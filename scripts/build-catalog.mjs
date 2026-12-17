@@ -88,7 +88,7 @@ mkdirSync('public/catalog',{recursive:true})
 writeFileSync('public/catalog/'+file,body)
 writeFileSync('lib/catalog-version.ts', "export const catalogueHash = '"+digest+"'\n")
 writeFileSync('supabase/imports/2027-audit.json', JSON.stringify(audit,null,2)+'\n')
-const rows = players.map((p,i)=>({...p,...scores[i],roster_version:'2027-v1'}))
+const rows = players.map((p,i)=>({...p,...scores[i],player_pool:'season_2027',roster_version:'2027-v1'}))
 const columns = Object.keys(rows[0]).join(', ')
 const sql = [
   'begin;',

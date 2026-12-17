@@ -1,18 +1,17 @@
 'use client'
 
-import { startTiming } from '@/lib/load-timing'
 import { useMemo, useRef, useState } from 'react'
 import { AuctionReactions } from '@/components/auction/AuctionReactions'
 import { getBidIncrements, formatPrice } from '@/lib/auction-helpers'
+import { createIdempotencyKey } from '@/lib/idempotency'
 import { MATCH_AUCTION_MODE, MATCH_QUICK_BID_INCREMENTS } from '@/lib/match-auction'
-import { auctionAction } from '@/lib/auction-action'
-import { AuctionLiveState, AuctionMode } from '@/types'
+import { supabaseClient } from '@/lib/supabase'
+import { AuctionMode } from '@/types'
 
 type Props = {
-  auction: AuctionLiveState
-  stale: boolean
-  onRefetch: () => void | Promise<void>
+  auctionSessionId: string
   auctionMode?: AuctionMode
+  participantId: string
   currentPrice: number
   hasHighestBid: boolean
   budgetRemaining: number
@@ -32,10 +31,9 @@ type ActionState = {
 } | null
 
 export function BidActions({
-  auction,
-  stale,
-  onRefetch,
+  auctionSessionId,
   auctionMode = 'full_auction',
+  participantId,
   currentPrice,
   hasHighestBid,
   budgetRemaining,
@@ -59,46 +57,62 @@ export function BidActions({
       : auctionMode === MATCH_AUCTION_MODE
         ? [...MATCH_QUICK_BID_INCREMENTS]
         : getBidIncrements(currentPrice)
-  const hasInsufficientBudget = isOpeningBid ? budgetRemaining < currentPrice : budgetRemaining <= currentPrice
+  const minimumRequiredBid = currentPrice + (increments[0]?.amount ?? 0)
+  const hasInsufficientBudget = budgetRemaining < minimumRequiredBid
+  const isViewerOnly = isHighestBidder || squadCount >= squadLimit || hasInsufficientBudget
 
-  const busy = useRef(false)
-  const blocked = stale || auction.status !== 'live' || !auction.current_player_id || !auction.ends_at
-  const disabled = blocked || isPaused || isExpired || isHighestBidder || squadCount >= squadLimit || hasInsufficientBudget
+  const disabled = isPaused || isExpired || isViewerOnly
   const disabledReason = useMemo(() => {
-    if (stale) return 'Syncing the auction. Bidding will resume when connected.'
-    if (isPaused) return 'Host has paused the auction.'
-    if (blocked) return 'Waiting for the next player.'
-    if (isExpired) return 'Timer expired. Waiting for result.'
-    if (isHighestBidder) return 'You already hold the highest confirmed bid.'
-    if (squadCount >= squadLimit) return 'Your squad limit is full.'
-    if (hasInsufficientBudget) return isOpeningBid ? 'Available budget is below the current price.' : 'Available budget must exceed the current price.'
-    if (skipped) return `Pass recorded · ${skipCount}/${activeCount} franchises skipped`
+    if (isPaused) return 'The auction is paused right now.'
+    if (isExpired) return 'Time is up. Waiting for the result.'
+    if (isHighestBidder) return 'You already have the top bid. Waiting for a challenger.'
+    if (squadCount >= squadLimit) return 'Your squad is full.'
+    if (hasInsufficientBudget) return `You need at least ${formatPrice(minimumRequiredBid)} to place the next valid bid.`
+    if (skipped) return 'Pass recorded. You can still re-enter by placing a bid before this player resolves.'
     return 'Place a bid or skip this player.'
-  }, [stale, blocked, activeCount, hasInsufficientBudget, isExpired, isHighestBidder, isOpeningBid, isPaused, skipCount, skipped, squadCount, squadLimit])
+  }, [hasInsufficientBudget, isExpired, isHighestBidder, isPaused, minimumRequiredBid, skipped, squadCount, squadLimit])
 
-  const submit = async (action: 'bid' | 'skip', delta = 0) => {
-    if (busy.current || blocked || isExpired || isHighestBidder) return
-    if (action === 'skip' ? skipped : disabled || currentPrice + delta > budgetRemaining) return
-    busy.current = true
-    setLoadingAction(action)
+  const placeBid = async (delta: number) => {
+    if (disabled) return
+    setLoadingAction('bid')
     setMessage(null)
-    const finishTiming = action === 'bid' ? startTiming('bid') : null
-    try {
-      const result = await auctionAction(auction, action, action === 'bid' ? currentPrice + delta : undefined)
-      if (!result.success) {
-        setMessage({ tone: 'error', text: result.error || 'Action rejected.' })
-        if (result.refresh) void onRefetch()
-      } else {
-        setMessage({ tone: 'success', text: action === 'bid' ? 'Bid placed.' : 'Pass recorded.' })
-      }
-    } catch {
-      setMessage({ tone: 'error', text: 'Confirmation lost. Checking the latest bid before you retry.' })
-      void onRefetch()
-    } finally {
-      finishTiming?.()
-      busy.current = false
-      setLoadingAction(null)
+    const bidAmount = currentPrice + delta
+    const { data, error } = await supabaseClient.rpc('place_bid', {
+      p_auction_session_id: auctionSessionId,
+      p_bidder_participant_id: participantId,
+      p_bid_amount: bidAmount,
+      p_idempotency_key: createIdempotencyKey('bid', auctionSessionId)
+    })
+
+    if (error) {
+      setMessage({ tone: 'error', text: error.message })
+    } else if (data?.success === false) {
+      setMessage({ tone: 'error', text: data.error || 'Bid rejected.' })
+    } else {
+      setMessage({ tone: 'success', text: 'Bid placed.' })
     }
+
+    setLoadingAction(null)
+  }
+
+  const skip = async () => {
+    if (isPaused || isExpired || isViewerOnly || loadingAction !== null) return
+    setLoadingAction('skip')
+    setMessage(null)
+    const { data, error } = await supabaseClient.rpc('skip_player', {
+      p_auction_session_id: auctionSessionId,
+      p_participant_id: participantId
+    })
+
+    if (error) {
+      setMessage({ tone: 'error', text: error.message })
+    } else if (data?.success === false) {
+      setMessage({ tone: 'error', text: data.error || 'Skip failed.' })
+    } else {
+      setMessage({ tone: 'success', text: 'Pass recorded.' })
+    }
+
+    setLoadingAction(null)
   }
 
   return (
@@ -108,7 +122,7 @@ export function BidActions({
     >
       <div className="auction-action-head">
         <div className="auction-action-copy">
-          <span className="status-label">Action bar</span>
+          <span className="status-label">Your Move</span>
           <p className="auction-action-caption">{disabledReason}</p>
         </div>
         <div className="auction-action-budget">
@@ -118,41 +132,55 @@ export function BidActions({
       </div>
 
       <div className="auction-action-body">
-        <div className="auction-bid-buttons">
-          {increments.map((inc, index) => {
-            const target = currentPrice + inc.amount
-            const unavailable = disabled || budgetRemaining < target || loadingAction !== null
-            const isReactionAnchor = auctionMode === MATCH_AUCTION_MODE && index === increments.length - 1
+        {isViewerOnly ? (
+          <div className="text-sm text-muted">
+            {isHighestBidder
+              ? 'You lead this player right now. Wait for another franchise to bid or for the timer to expire.'
+              : squadCount >= squadLimit
+                ? 'Your squad is full. You stay connected as a viewer for this player.'
+                : hasInsufficientBudget
+                  ? `You need at least ${formatPrice(minimumRequiredBid)} to place the next valid bid. You stay connected as a viewer for this player.`
+                  : `Pass recorded · ${skipCount}/${activeCount} franchises skipped. You can still place a bid.`}
+          </div>
+        ) : (
+          <>
+            <div className="auction-bid-buttons">
+              {increments.map((inc, index) => {
+                const target = currentPrice + inc.amount
+                const unavailable = disabled || budgetRemaining < target || loadingAction !== null
+                const isReactionAnchor = auctionMode === MATCH_AUCTION_MODE && index === increments.length - 1
 
-            return (
+                return (
+                  <button
+                    key={inc.label}
+                    ref={isReactionAnchor ? matchReactionAnchorRef : undefined}
+                    onClick={() => placeBid(inc.amount)}
+                    disabled={unavailable}
+                    className="btn btn-green btn-sm auction-bid-button"
+                  >
+                    <span>{inc.label}</span>
+                    <strong>{formatPrice(target)}</strong>
+                  </button>
+                )
+              })}
+            </div>
+
+            <div ref={skipStackRef} className="auction-skip-stack">
+              <AuctionReactions
+                auctionSessionId={auctionSessionId}
+                anchorRef={auctionMode === MATCH_AUCTION_MODE ? matchReactionAnchorRef : skipStackRef}
+                anchorPlacement={auctionMode === MATCH_AUCTION_MODE ? 'top-right' : 'default'}
+              />
               <button
-                key={inc.label}
-                ref={isReactionAnchor ? matchReactionAnchorRef : undefined}
-                onClick={() => submit('bid', inc.amount)}
-                disabled={unavailable}
-                className="btn btn-green btn-sm auction-bid-button"
+                onClick={skip}
+                disabled={loadingAction !== null || skipped || isPaused || isExpired || isViewerOnly}
+                className="btn btn-danger btn-sm auction-skip-button"
               >
-                <span>{inc.label}</span>
-                <strong>{formatPrice(target)}</strong>
+                {loadingAction === 'skip' ? 'Submitting…' : skipped ? `${skipCount}/${activeCount} skipped` : 'Skip'}
               </button>
-            )
-          })}
-        </div>
-
-        <div ref={skipStackRef} className="auction-skip-stack">
-          <AuctionReactions
-            auctionSessionId={auction.auction_session_id}
-            anchorRef={auctionMode === MATCH_AUCTION_MODE ? matchReactionAnchorRef : skipStackRef}
-            anchorPlacement={auctionMode === MATCH_AUCTION_MODE ? 'top-right' : 'default'}
-          />
-          <button
-            onClick={() => submit('skip')}
-            disabled={blocked || loadingAction !== null || skipped || isPaused || isExpired || isHighestBidder}
-            className="btn btn-danger btn-sm auction-skip-button"
-          >
-            {loadingAction === 'skip' ? 'Submitting…' : skipped ? `${skipCount}/${activeCount} skipped` : 'Skip'}
-          </button>
-        </div>
+            </div>
+          </>
+        )}
       </div>
       {message && <p className={`auction-feedback-copy ${message ? `is-${message.tone}` : ''}`}>{message.text}</p>}
     </section>
